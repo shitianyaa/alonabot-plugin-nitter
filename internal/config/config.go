@@ -29,7 +29,6 @@ const (
 	defaultMergeTweetThreshold    = 2
 	defaultSendTargetInterval     = 1500 * time.Millisecond
 	defaultSendUserInterval       = 2 * time.Second
-	defaultMaxTweetsPerCheck      = 20
 )
 
 // FetchConfig 描述抓取来源、自建实例与出站代理策略。
@@ -82,11 +81,10 @@ type TranslationConfig struct {
 
 // DeliveryConfig 描述合并转发与发送节奏控制。
 type DeliveryConfig struct {
-	MergeTweetThreshold        int
-	ForwardRejectPlainFallback bool
-	SendTargetInterval         time.Duration
-	SendUserInterval           time.Duration
-	ManualSendInterval         time.Duration
+	MergeTweetThreshold int
+	SendTargetInterval  time.Duration
+	SendUserInterval    time.Duration
+	ManualSendInterval  time.Duration
 }
 
 // Snapshot 是不可变的完整配置视图，适合通过 atomic.Pointer 并发共享。
@@ -167,11 +165,10 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 			ShowOriginal: true,
 		},
 		Delivery: DeliveryConfig{
-			MergeTweetThreshold:        defaultMergeTweetThreshold,
-			ForwardRejectPlainFallback: false,
-			SendTargetInterval:         defaultSendTargetInterval,
-			SendUserInterval:           defaultSendUserInterval,
-			ManualSendInterval:         0,
+			MergeTweetThreshold: defaultMergeTweetThreshold,
+			SendTargetInterval:  defaultSendTargetInterval,
+			SendUserInterval:    defaultSendUserInterval,
+			ManualSendInterval:  0,
 		},
 		Groups: groups,
 	}
@@ -205,19 +202,25 @@ func EncodeGroupsForPatch(groups []model.Group) []map[string]any {
 			key = string(model.GroupList)
 		}
 		fields := map[string]any{
-			"id":                     g.ID,
-			"name":                   g.Name,
-			"enabled":                g.Enabled,
-			"push_targets":           nonNilStrings(g.PushTargets),
-			"check_interval_minutes": g.CheckIntervalMinutes,
-			"daily_check_times":      nonNilStrings(g.DailyCheckTimes),
-			"filter_reposts":         g.FilterReposts,
-			"media_mode":             string(normalizeMediaMode(string(g.MediaMode))),
-			"translate_enabled":      g.TranslateEnabled,
+			"id":                            g.ID,
+			"name":                          g.Name,
+			"enabled":                       g.Enabled,
+			"push_targets":                  nonNilStrings(g.PushTargets),
+			"check_interval_minutes":        g.CheckIntervalMinutes,
+			"daily_check_times":             nonNilStrings(g.DailyCheckTimes),
+			"notify_no_updates":             g.NotifyNoUpdates,
+			"max_tweets_per_check":          g.MaxTweetsPerCheck,
+			"filter_plain_text":             g.FilterPlainText,
+			"omit_status_url":               g.OmitStatusURL,
+			"hide_original_when_translated": g.HideOriginalWhenTranslated,
+			"filter_reposts":                g.FilterReposts,
+			"media_mode":                    string(normalizeMediaMode(string(g.MediaMode))),
+			"translate_enabled":             g.TranslateEnabled,
 		}
 		if g.Type == model.GroupList {
 			fields["watch_lists"] = nonNilStrings(g.WatchLists)
 		} else {
+			fields["filter_sensitive"] = g.FilterSensitive
 			fields["watch_users"] = nonNilStrings(g.WatchUsers)
 		}
 		rows = append(rows, map[string]any{key: fields})
@@ -258,15 +261,15 @@ func readGroups(items []sdkconfig.Template) ([]model.Group, error) {
 			PushTargets:                dedupeNonEmpty(item.Strings("push_targets")),
 			CheckIntervalMinutes:       clampInt(int(item.Int("check_interval_minutes")), 0, 1440, 30),
 			DailyCheckTimes:            normalizeDailyTimes(item.Strings("daily_check_times")),
-			NotifyNoUpdates:            false,
+			NotifyNoUpdates:            item.Bool("notify_no_updates"),
 			FilterReposts:              item.Bool("filter_reposts"),
-			FilterSensitive:            false,
-			FilterPlainText:            false,
-			MaxTweetsPerCheck:          defaultMaxTweetsPerCheck,
+			FilterSensitive:            gType == model.GroupBlogger && item.Bool("filter_sensitive"),
+			FilterPlainText:            item.Bool("filter_plain_text"),
+			MaxTweetsPerCheck:          min(200, max(0, int(item.Int("max_tweets_per_check")))),
 			MediaMode:                  normalizeMediaMode(item.String("media_mode")),
-			OmitStatusURL:              true,
+			OmitStatusURL:              item.Bool("omit_status_url"),
 			TranslateEnabled:           item.Bool("translate_enabled"),
-			HideOriginalWhenTranslated: false,
+			HideOriginalWhenTranslated: item.Bool("hide_original_when_translated"),
 		}
 		if gType == model.GroupList {
 			g.WatchLists = normalizeListIDs(item.Strings("watch_lists"))

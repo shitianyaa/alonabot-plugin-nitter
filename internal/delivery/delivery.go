@@ -72,13 +72,13 @@ func PreuploadItems(ctx context.Context, tr Transport, items []Item) []Item {
 
 // Options 控制一次批次发送的合并、降级与节奏策略。
 type Options struct {
-	MergeThreshold             int
-	ForwardRejectPlainFallback bool
-	AllowForwardDirectFallback bool // 手动查询时，合并转发明确被拒可退逐条直发
-	ItemInterval               time.Duration
+	MergeThreshold int
+	ItemInterval   time.Duration
+	// TrackAttempt 在即将提交时传 true，仅在确认拒收且准备降级时传 false。
+	TrackAttempt func(ids []string, sending bool) error
 }
 
-// Outcome 记录单条推文在目标会话上的确定终态，Unknown 禁止重发。
+// Outcome 记录单条推文在目标会话上的结果，Pending 尚未提交，Unknown 禁止重发。
 type Outcome struct {
 	TweetID    string
 	Status     model.DeliveryStatus
@@ -238,100 +238,103 @@ func (s *Service) Deliver(ctx context.Context, tr Transport, sid string, items [
 
 	// 2. 支持合并转发（如 OneBot 11）且满足阈值时走合并转发分块。
 	if caps.Forward && opts.MergeThreshold > 0 && len(items) >= opts.MergeThreshold {
-		outcomes, rejectedAll := s.deliverForward(ctx, tr, sid, items, uploaded, opts)
-		if !rejectedAll {
-			return outcomes
-		}
-		// 仅在明确 SendRejected（确认未送达）时按策略降级；SendUnknown 绝不重发。
-		if opts.AllowForwardDirectFallback {
-			slog.WarnContext(ctx, "合并转发被平台拒收，自动降级逐条直发", "sid", sid, "count", len(items))
-			return s.deliverDirect(ctx, tr, sid, caps, items, uploaded, opts)
-		}
-		if opts.ForwardRejectPlainFallback {
-			slog.WarnContext(ctx, "合并转发被平台拒收，自动降级纯文本链接", "sid", sid, "count", len(items))
-			return s.deliverPlainLinks(ctx, tr, sid, items)
-		}
-		return outcomes
+		return s.deliverForward(ctx, tr, sid, caps, items, uploaded, opts)
 	}
-
-	// 3. 逐条直发（Telegram 相册 / QQ 官方 Markdown 降级 / OneBot 单条直发）。
 	return s.deliverDirect(ctx, tr, sid, caps, items, uploaded, opts)
 }
 
-func (s *Service) deliverForward(ctx context.Context, tr Transport, sid string, items []Item, uploaded [][]UploadedMedia, opts Options) ([]Outcome, bool) {
-	outcomes := make([]Outcome, len(items))
-	allRejected := true
+func pending(items []Item, err error) []Outcome {
+	out := make([]Outcome, len(items))
+	for i, it := range items {
+		out[i] = Outcome{TweetID: it.Rendered.Tweet.ID, Status: model.DeliveryPending, Err: err}
+	}
+	return out
+}
 
+func (o Options) track(ctx context.Context, ids []string, sending bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.TrackAttempt != nil {
+		return o.TrackAttempt(ids, sending)
+	}
+	return nil
+}
+
+func (s *Service) deliverForward(ctx context.Context, tr Transport, sid string, caps SessionCaps, items []Item, uploaded [][]UploadedMedia, opts Options) []Outcome {
+	out := pending(items, nil)
 	for start := 0; start < len(items); start += defaultForwardChunk {
 		end := min(start+defaultForwardChunk, len(items))
 		var nodes []message.ForwardItem
+		var ids []string
 		for i := start; i < end; i++ {
 			chain := buildPlainMediaChain(items[i].Rendered, uploaded[i])
 			if len(chain) == 0 {
-				outcomes[i] = Outcome{TweetID: items[i].Rendered.Tweet.ID, Status: model.DeliverySkipped}
+				out[i].Status = model.DeliverySkipped
 				continue
 			}
 			nodes = append(nodes, message.ForwardItem{Chain: chain})
+			ids = append(ids, out[i].TweetID)
 		}
 		if len(nodes) == 0 {
 			continue
 		}
+		if err := opts.track(ctx, ids, true); err != nil {
+			copy(out[start:], pending(items[start:], err))
+			break
+		}
 		res, err := tr.Send(ctx, sid, message.Forward(nodes...))
 		status := classifySendResult(res, err)
-		if status != model.DeliveryRejected {
-			allRejected = false
-		}
-		ref := ""
-		if res != nil {
-			ref = res.Ref()
+		if status == model.DeliveryRejected {
+			if err := opts.track(ctx, ids, false); err != nil {
+				copy(out[start:], pending(items[start:], err))
+				break
+			}
+			slog.WarnContext(ctx, "合并转发被拒，当前分块改为逐条发送", "sid", sid, "count", len(ids))
+			copy(out[start:end], s.deliverDirect(ctx, tr, sid, caps, items[start:end], uploaded[start:end], opts))
+			for _, r := range out[start:end] {
+				if r.Status == model.DeliveryPending {
+					return out
+				}
+			}
+			continue
 		}
 		for i := start; i < end; i++ {
-			if outcomes[i].Status == model.DeliverySkipped {
-				continue
-			}
-			outcomes[i] = Outcome{
-				TweetID:    items[i].Rendered.Tweet.ID,
-				Status:     status,
-				MessageRef: ref,
-				Err:        err,
+			if out[i].Status != model.DeliverySkipped {
+				out[i] = outcomeFromResult(out[i].TweetID, res, err)
 			}
 		}
-		if status == model.DeliveryUnknown || status == model.DeliveryRejected {
-			// 后续分块标记未尝试/失败，不再盲发。
-			for j := end; j < len(items); j++ {
-				outcomes[j] = Outcome{TweetID: items[j].Rendered.Tweet.ID, Status: model.DeliveryRejected, Err: err}
-			}
+		if status == model.DeliveryUnknown {
 			break
 		}
 	}
-	return outcomes, allRejected
+	return out
 }
 
 func (s *Service) deliverDirect(ctx context.Context, tr Transport, sid string, caps SessionCaps, items []Item, uploaded [][]UploadedMedia, opts Options) []Outcome {
-	outcomes := make([]Outcome, len(items))
+	out := pending(items, nil)
 	for i, item := range items {
-		if ctx.Err() != nil {
-			outcomes[i] = Outcome{TweetID: item.Rendered.Tweet.ID, Status: model.DeliveryFailed, Err: ctx.Err()}
+		if item.Rendered.SuppressText && len(uploaded[i]) == 0 {
+			out[i].Status = model.DeliverySkipped
 			continue
 		}
 		if i > 0 && opts.ItemInterval > 0 {
 			select {
 			case <-time.After(opts.ItemInterval):
 			case <-ctx.Done():
-				outcomes[i] = Outcome{TweetID: item.Rendered.Tweet.ID, Status: model.DeliveryFailed, Err: ctx.Err()}
-				continue
 			}
 		}
-		outcomes[i] = s.deliverOneDirect(ctx, tr, sid, &caps, item.Rendered, uploaded[i])
+		if err := opts.track(ctx, []string{out[i].TweetID}, true); err != nil {
+			out[i].Err = err
+			break
+		}
+		out[i] = s.deliverOneDirect(ctx, tr, sid, &caps, item.Rendered, uploaded[i])
 	}
-	return outcomes
+	return out
 }
 
 func (s *Service) deliverOneDirect(ctx context.Context, tr Transport, sid string, caps *SessionCaps, rendered render.RenderedTweet, mediaList []UploadedMedia) Outcome {
 	tweetID := rendered.Tweet.ID
-	if rendered.SuppressText && len(mediaList) == 0 {
-		return Outcome{TweetID: tweetID, Status: model.DeliverySkipped}
-	}
 
 	// Telegram 路径：支持连续图片/视频自动组成相册，按 1024/4096 UTF-16 限额拆分。
 	if caps.AlbumMedia {
@@ -472,34 +475,6 @@ func (s *Service) sendTextOrMarkdown(ctx context.Context, tr Transport, sid stri
 	return outcomeFromResult("", res, err)
 }
 
-func (s *Service) deliverPlainLinks(ctx context.Context, tr Transport, sid string, items []Item) []Outcome {
-	lines := make([]string, 0, len(items))
-	for _, item := range items {
-		if link := strings.TrimSpace(item.Rendered.LinkOnlyText); link != "" {
-			lines = append(lines, link)
-		}
-	}
-	if len(lines) == 0 {
-		return nil
-	}
-	res, err := tr.Send(ctx, sid, message.Text("以下推文合并转发受限，已改为链接：\n\n"+strings.Join(lines, "\n\n")))
-	status := classifySendResult(res, err)
-	ref := ""
-	if res != nil {
-		ref = res.Ref()
-	}
-	outcomes := make([]Outcome, len(items))
-	for i, item := range items {
-		outcomes[i] = Outcome{
-			TweetID:    item.Rendered.Tweet.ID,
-			Status:     status,
-			MessageRef: ref,
-			Err:        err,
-		}
-	}
-	return outcomes
-}
-
 func buildPlainMediaChain(rendered render.RenderedTweet, mediaList []UploadedMedia) message.Chain {
 	var chain message.Chain
 	if !rendered.SuppressText && strings.TrimSpace(rendered.PlainText) != "" {
@@ -559,7 +534,7 @@ func classifySendResult(res *message.SendResult, err error) model.DeliveryStatus
 					return model.DeliveryUnknown
 				}
 			}
-			return model.DeliveryRejected
+			return model.DeliveryUnknown
 		case message.SendUnknown:
 			return model.DeliveryUnknown
 		}

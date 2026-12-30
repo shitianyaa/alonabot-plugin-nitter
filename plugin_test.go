@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AlonaBot/AlonaBot/plugintest"
 	"github.com/AlonaBot/AlonaBot/sdk/ai/llm"
@@ -124,6 +125,8 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 		"watch_users":            []string{"nasa"},
 		"push_targets":           []string{groupSID},
 		"check_interval_minutes": 30,
+		"daily_check_times":      []string{"10:30", "10:31"},
+		"notify_no_updates":      true,
 		"filter_reposts":         true,
 		"media_mode":             "full",
 		"translate_enabled":      false,
@@ -157,7 +160,9 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 	admin := plugintest.User{ID: "admin1", Name: "Admin"}
 	normal := plugintest.User{ID: "user1", Name: "Alice"}
 
+	clock := plugintest.NewClock(time.Date(time.Now().Year()+1, 1, 1, 10, 23, 0, 0, time.FixedZone("CST", 8*3600)))
 	h := plugintest.New(t).
+		WithClock(clock).
 		Plugin(p).
 		Config(p, string(cfgBytes)).
 		Admin(admin.ID).
@@ -282,6 +287,30 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 	pushed := joinSends(h.TakeBackgroundSends())
 	if !strings.Contains(pushed, "Breaking Lunar Discovery") || !strings.Contains(joinedCheck, "发现新推文 1 条") {
 		t.Fatalf("expected incremental push + summary, got push=%q summary=%q", pushed, joinedCheck)
+	}
+
+	// 10:23 启动，配置多次热更新后仍在 10:30 由 Core 自然触发主动发送。
+	mu.Lock()
+	nitterEP["/nasa,spacex,esa/rss"] = strings.NewReplacer("80099", "80100", "Breaking Lunar Discovery", "Scheduled Lunar Update").Replace(nitterEP["/nasa,spacex,esa/rss"])
+	mu.Unlock()
+	clock.Advance(7 * time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sent, err := h.WaitBackgroundSends(ctx, 1)
+	if err != nil || !strings.Contains(joinSends(sent), "Scheduled Lunar Update") {
+		t.Fatalf("scheduled push: %v, sends=%v", err, sent)
+	}
+	// 手动检查与定时任务串行，复查同一批内容不能再次投递。
+	res = h.Text(groupChat, admin, "/推文检查 科技组")
+	if !strings.Contains(joinSends(res.Sends), "暂无新推文") || len(h.TakeBackgroundSends()) != 0 {
+		t.Fatalf("unexpected repeat: %+v", res.Sends)
+	}
+
+	// 定点与间隔在 10:30 重合，不应额外通知。10:31 仅命中上海时区的定点检查。
+	clock.Advance(time.Minute)
+	sent, err = h.WaitBackgroundSends(ctx, 1)
+	if err != nil || len(sent) != 1 || !strings.Contains(joinSends(sent), "本次检查无新推文") {
+		t.Fatalf("daily notice: %v, sends=%v", err, sent)
 	}
 
 	// 9. /推文暂停 -> /推文恢复 -> /推文清理

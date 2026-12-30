@@ -16,7 +16,13 @@ printf '%s\n' "$imports" | awk -v module="$module/" '
   {
     name = $1; sub(module, "", name)
     seen[name] = 1
-    if (!(name in limited)) next
+    if (!(name in limited)) {
+      if (index(name, "internal/") == 1) {
+        printf "%s 尚未登记到 scripts/layers.txt\n", name
+        failed = 1
+      }
+      next
+    }
     for (i = 2; i <= NF; i++) {
       if (index($i, module) != 1) continue
       dependency = substr($i, length(module) + 1)

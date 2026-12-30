@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func sampleItem(id, text string, files ...MediaFile) Item {
 	}
 }
 
-func TestOneBotForwardAndUnknownNoRetry(t *testing.T) {
+func TestOneBotForwardReceiptsAndFallback(t *testing.T) {
 	tr := &fakeTransport{
 		desc: &message.OutboundDescription{
 			Formats: []message.Format{
@@ -71,9 +72,7 @@ func TestOneBotForwardAndUnknownNoRetry(t *testing.T) {
 		sampleItem("1", "first"),
 		sampleItem("2", "second"),
 	}, Options{
-		MergeThreshold:             2,
-		AllowForwardDirectFallback: true,
-		ForwardRejectPlainFallback: true,
+		MergeThreshold: 2,
 	})
 	// Unknown 绝不降级重发。
 	if len(tr.sent) != 1 {
@@ -81,6 +80,28 @@ func TestOneBotForwardAndUnknownNoRetry(t *testing.T) {
 	}
 	if outs[0].Status != model.DeliveryUnknown || outs[1].Status != model.DeliveryUnknown {
 		t.Fatalf("expected Unknown outcomes, got %+v", outs)
+	}
+
+	// 第二块明确拒绝时只降级该块，不重复第一块，后续分块继续发送。
+	items := make([]Item, 31)
+	for i := range items {
+		items[i] = sampleItem(fmt.Sprint(i+1), "post")
+	}
+	tr.sent = nil
+	tr.sendFn = func(i int, _ message.Content) (*message.SendResult, error) {
+		if i == 1 {
+			return &message.SendResult{Status: message.SendRejected}, nil
+		}
+		return &message.SendResult{Status: message.SendAccepted}, nil
+	}
+	outs = svc.Deliver(context.Background(), tr, "ob:group:1", items, Options{MergeThreshold: 2})
+	if len(tr.sent) != 18 {
+		t.Fatalf("expected 3 forwards and 15 direct sends, got %d", len(tr.sent))
+	}
+	for i, o := range outs {
+		if o.Status != model.DeliveryAccepted || o.TweetID != items[i].Rendered.Tweet.ID {
+			t.Fatalf("unexpected receipt %d: %+v", i, o)
+		}
 	}
 }
 

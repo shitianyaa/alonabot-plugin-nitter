@@ -21,26 +21,9 @@ import (
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
 )
-
-type stubRuntime struct {
-	snap       config.Snapshot
-	router     *source.Router
-	downloader *media.Downloader
-	tempDir    string
-}
-
-func (s *stubRuntime) Snapshot() config.Snapshot     { return s.snap }
-func (s *stubRuntime) Router() *source.Router        { return s.router }
-func (s *stubRuntime) Downloader() *media.Downloader { return s.downloader }
-func (s *stubRuntime) TempDir() string               { return s.tempDir }
-func (s *stubRuntime) SanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
 
 type stubTranslator struct{}
 
@@ -125,13 +108,13 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 		Delivery:    config.DeliveryConfig{MergeTweetThreshold: 0},
 	}
 
-	rt := &stubRuntime{
-		snap:       cfg,
-		router:     router,
-		downloader: &media.Downloader{MediaHTTP: clients.Media, NitterHTTP: clients.Nitter, AllowPrivate: true},
-		tempDir:    t.TempDir(),
+	rt := runenv.View{
+		Snapshot:   cfg,
+		Router:     router,
+		Downloader: &media.Downloader{MediaHTTP: clients.Media, NitterHTTP: clients.Nitter, AllowPrivate: true},
+		TempDir:    t.TempDir(),
 	}
-	svc := NewService(rt, delivery.NewService(), stubTranslator{})
+	svc := NewService(func() runenv.View { return rt }, delivery.NewService(), stubTranslator{})
 
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
@@ -164,7 +147,7 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 		UserID:    "u1",
 		Username:  "@nasa",
 		Limit:     1,
-		Config:    cfg,
+		Config:    rt,
 	})
 	if err != nil || reply != "" {
 		t.Fatalf("expected direct delivery with empty error reply, got reply=%q err=%v", reply, err)
@@ -177,7 +160,7 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 		UserID:    "u1",
 		Username:  "nasa",
 		Limit:     1,
-		Config:    cfg,
+		Config:    rt,
 	})
 	if err != nil || !strings.Contains(replyCD, "操作过于频繁") {
 		t.Fatalf("expected cooldown warning, got reply=%q err=%v", replyCD, err)
@@ -189,7 +172,7 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 		UserID:         "u1",
 		BypassCooldown: true,
 		Username:       "https://x.com/nasa/status/90001",
-		Config:         cfg,
+		Config:         rt,
 	})
 	if err != nil || replyAdmin != "" {
 		t.Fatalf("expected single status link manual query to succeed, got reply=%q err=%v", replyAdmin, err)
@@ -201,20 +184,20 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 	// 2. 链接自动预览：Fx 失败自动回退 Vx + 同会话防抖 + 黑名单群跳过。
 	sent = nil
 	links := model.ExtractStatusLinks("看看 https://x.com/nasa/status/90001。")
-	if err := svc.PreviewLinks(context.Background(), target, "test:group:g1", message.ChatGroup, "g1", links, cfg); err != nil {
+	if err := svc.PreviewLinks(context.Background(), target, "test:group:g1", message.ChatGroup, "g1", links, rt); err != nil {
 		t.Fatalf("preview links failed: %v", err)
 	}
 	if len(sent) != 1 || !strings.Contains(sent[0], "Vx fallback status preview") {
 		t.Fatalf("expected Vx fallback preview, got %+v", sent)
 	}
-	// 90 秒内重复同链接应防抖。
+	// 60 秒内重复同链接应防抖。
 	sent = nil
-	_ = svc.PreviewLinks(context.Background(), target, "test:group:g1", message.ChatGroup, "g1", links, cfg)
+	_ = svc.PreviewLinks(context.Background(), target, "test:group:g1", message.ChatGroup, "g1", links, rt)
 	if len(sent) != 0 {
 		t.Fatalf("expected duplicate link debounced, got %+v", sent)
 	}
 	// 黑名单群跳过。
-	_ = svc.PreviewLinks(context.Background(), target, "test:group:blocked_chat", message.ChatGroup, "blocked_chat", links, cfg)
+	_ = svc.PreviewLinks(context.Background(), target, "test:group:blocked_chat", message.ChatGroup, "blocked_chat", links, rt)
 	if len(sent) != 0 {
 		t.Fatalf("expected blacklisted group skipped, got %+v", sent)
 	}

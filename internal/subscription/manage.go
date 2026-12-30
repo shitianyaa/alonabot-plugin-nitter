@@ -16,9 +16,13 @@ func ResolveGroupForCheck(groups []model.Group, sessionSID, groupQuery string) (
 	if strings.TrimSpace(groupQuery) != "" {
 		for _, g := range groups {
 			if g.MatchesQuery(groupQuery) {
+				if !g.Enabled {
+					return model.Group{}, fmt.Sprintf("分组「%s」已停用。", g.DisplayName())
+				}
 				if !g.HasTarget(sessionSID) {
 					return model.Group{}, fmt.Sprintf("分组「%s」的推送目标不包含当前会话，请在对应目标会话执行检查。", g.DisplayName())
 				}
+				g.PushTargets = []string{sessionSID}
 				return g, ""
 			}
 		}
@@ -27,7 +31,8 @@ func ResolveGroupForCheck(groups []model.Group, sessionSID, groupQuery string) (
 
 	var matched []model.Group
 	for _, g := range groups {
-		if g.HasTarget(sessionSID) {
+		if g.Enabled && g.HasTarget(sessionSID) {
+			g.PushTargets = []string{sessionSID}
 			matched = append(matched, g)
 		}
 	}
@@ -49,7 +54,7 @@ func ResolveGroupForCheck(groups []model.Group, sessionSID, groupQuery string) (
 func (s *Service) Pause(ctx context.Context, snap config.Snapshot, groupQuery string) (string, error) {
 	q := strings.TrimSpace(groupQuery)
 	if q == "" {
-		if err := s.Store.SetPaused(ctx, store.PauseScopeAll, true); err != nil {
+		if err := s.Store.Pause(ctx, store.PauseScopeAll); err != nil {
 			return "", err
 		}
 		return "已暂停全部推文订阅推送。", nil
@@ -58,7 +63,7 @@ func (s *Service) Pause(ctx context.Context, snap config.Snapshot, groupQuery st
 	if !ok {
 		return fmt.Sprintf("未找到分组「%s」。", q), nil
 	}
-	if err := s.Store.SetPaused(ctx, g.Key(), true); err != nil {
+	if err := s.Store.Pause(ctx, g.Key()); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("已暂停分组「%s」的订阅推送。", g.DisplayName()), nil
@@ -66,27 +71,30 @@ func (s *Service) Pause(ctx context.Context, snap config.Snapshot, groupQuery st
 
 // Resume 解除暂停并标记对应分组下次检查重建基线，防止补发停机期间历史积压。
 func (s *Service) Resume(ctx context.Context, snap config.Snapshot, groupQuery string) (string, error) {
+	s.progressMu.Lock()
+	defer s.progressMu.Unlock()
 	q := strings.TrimSpace(groupQuery)
 	if q == "" {
-		if err := s.Store.SetPaused(ctx, store.PauseScopeAll, false); err != nil {
+		if err := s.Store.Resume(ctx, store.PauseScopeAll); err != nil {
 			return "", err
 		}
-		for _, g := range snap.Groups {
-			_ = s.Store.SetPaused(ctx, g.Key(), false)
-		}
-		if err := s.Store.MarkGroupNeedsRecovery(ctx, ""); err != nil {
-			return "", err
-		}
-		return "已恢复全部推文订阅推送，下次检查将自动重建基线（不补发积压历史）。", nil
+		return "已恢复全部推文订阅推送，原先暂停的分组下次检查将自动重建基线（不补发积压历史）。", nil
 	}
 	g, ok := findGroupByQuery(snap.Groups, q)
 	if !ok {
 		return fmt.Sprintf("未找到分组「%s」。", q), nil
 	}
-	if err := s.Store.SetPaused(ctx, g.Key(), false); err != nil {
+	if all, err := s.Store.IsPaused(ctx, store.PauseScopeAll); err != nil {
 		return "", err
+	} else if all {
+		return "当前已全局暂停，请使用 /推文恢复 恢复全部分组。", nil
 	}
-	if err := s.Store.MarkGroupNeedsRecovery(ctx, g.Key()); err != nil {
+	if paused, err := s.Store.IsPaused(ctx, g.Key()); err != nil {
+		return "", err
+	} else if !paused {
+		return fmt.Sprintf("分组「%s」未暂停。", g.DisplayName()), nil
+	}
+	if err := s.Store.Resume(ctx, g.Key()); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("已恢复分组「%s」的订阅推送，下次检查将自动重建基线。", g.DisplayName()), nil
@@ -94,6 +102,8 @@ func (s *Service) Resume(ctx context.Context, snap config.Snapshot, groupQuery s
 
 // ClearProgress 重置指定分组或全部分组的已读记录与水位。
 func (s *Service) ClearProgress(ctx context.Context, snap config.Snapshot, groupQuery string) (string, error) {
+	s.progressMu.Lock()
+	defer s.progressMu.Unlock()
 	q := strings.TrimSpace(groupQuery)
 	if q == "" {
 		if err := s.Store.ClearProgress(ctx, ""); err != nil {

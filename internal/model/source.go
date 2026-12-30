@@ -34,10 +34,11 @@ const (
 	FetchFailed        FetchStatus = "failed"         // 抓取失败
 )
 
-// DeliveryStatus 描述一次发送或单目标投递的终态。
+// DeliveryStatus 描述一次发送或单目标投递的状态。
 type DeliveryStatus string
 
 const (
+	DeliveryPending  DeliveryStatus = "pending"
 	DeliveryAccepted DeliveryStatus = "accepted"
 	DeliveryRejected DeliveryStatus = "rejected"
 	DeliveryPartial  DeliveryStatus = "partial"
@@ -45,6 +46,15 @@ const (
 	DeliverySkipped  DeliveryStatus = "skipped"
 	DeliveryFailed   DeliveryStatus = "failed"
 )
+
+// Terminal 只有已处理的结果才允许推进分组进度。平台结果未知时禁止自动重发。
+func (d DeliveryStatus) Terminal() bool {
+	switch d {
+	case DeliveryAccepted, DeliveryRejected, DeliveryUnknown, DeliveryPartial, DeliverySkipped, DeliveryFailed:
+		return true
+	}
+	return false
+}
 
 // ScanResult 统一表示单个来源（博主或 List）的抓取结果。
 type ScanResult struct {

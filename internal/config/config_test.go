@@ -47,7 +47,7 @@ func TestEncodeGroupsForPatchAndNormalizers(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected blogger tagged key, got %+v", encoded[0])
 	}
-	if bRow["name"] != "科技组" || bRow["id"] != "tech" {
+	if bRow["name"] != "科技组" || bRow["id"] != "tech" || bRow["max_tweets_per_check"] != 10 || bRow["filter_sensitive"] != true {
 		t.Fatalf("unexpected blogger payload: %+v", bRow)
 	}
 	if users, ok := bRow["watch_users"].([]string); !ok || !slices.Equal(users, []string{"nasa", "spacex"}) {

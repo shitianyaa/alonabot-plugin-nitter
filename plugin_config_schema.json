@@ -203,6 +203,41 @@
                 "default": [],
                 "hint": "Asia/Shanghai wall-clock times such as 08:00."
               },
+              "notify_no_updates": {
+                "type": "bool",
+                "description": "Notify When No Updates",
+                "default": false
+              },
+              "max_tweets_per_check": {
+                "type": "int",
+                "description": "Tweets per Check (0 = unlimited)",
+                "default": 0,
+                "slider": {
+                  "min": 0,
+                  "max": 200,
+                  "step": 1
+                }
+              },
+              "filter_plain_text": {
+                "type": "bool",
+                "description": "Skip Text-only Tweets",
+                "default": false
+              },
+              "filter_sensitive": {
+                "type": "bool",
+                "description": "Filter Sensitive Tweets",
+                "default": false
+              },
+              "omit_status_url": {
+                "type": "bool",
+                "description": "Omit Tweet Link",
+                "default": true
+              },
+              "hide_original_when_translated": {
+                "type": "bool",
+                "description": "Hide Original after Translation",
+                "default": false
+              },
               "filter_reposts": {
                 "type": "bool",
                 "description": "Filter Pure Reposts",
@@ -268,6 +303,36 @@
                 "description": "Daily Check Times (HH:MM)",
                 "default": [],
                 "hint": "Asia/Shanghai wall-clock times such as 08:00."
+              },
+              "notify_no_updates": {
+                "type": "bool",
+                "description": "Notify When No Updates",
+                "default": false
+              },
+              "max_tweets_per_check": {
+                "type": "int",
+                "description": "Tweets per Check (0 = unlimited)",
+                "default": 0,
+                "slider": {
+                  "min": 0,
+                  "max": 200,
+                  "step": 1
+                }
+              },
+              "filter_plain_text": {
+                "type": "bool",
+                "description": "Skip Text-only Tweets",
+                "default": false
+              },
+              "omit_status_url": {
+                "type": "bool",
+                "description": "Omit Tweet Link",
+                "default": true
+              },
+              "hide_original_when_translated": {
+                "type": "bool",
+                "description": "Hide Original after Translation",
+                "default": false
               },
               "filter_reposts": {
                 "type": "bool",

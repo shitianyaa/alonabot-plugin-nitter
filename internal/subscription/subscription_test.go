@@ -21,32 +21,16 @@ import (
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/store"
 )
 
-type fakeRuntime struct {
-	snap       config.Snapshot
-	router     *source.Router
-	downloader *media.Downloader
-	tempDir    string
-}
-
-func (f *fakeRuntime) Snapshot() config.Snapshot     { return f.snap }
-func (f *fakeRuntime) Router() *source.Router        { return f.router }
-func (f *fakeRuntime) Downloader() *media.Downloader { return f.downloader }
-func (f *fakeRuntime) TempDir() string               { return f.tempDir }
-func (f *fakeRuntime) SanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
 type recordTransport struct {
-	partialTarget string
-	mu            sync.Mutex
-	sends         map[string][]string // targetSID -> rendered texts
+	partialTarget  string
+	forwardUnknown bool
+	mu             sync.Mutex
+	sends          map[string][]string // targetSID -> rendered texts
 }
 
 func newRecordTransport() *recordTransport {
@@ -66,6 +50,9 @@ func (r *recordTransport) Send(_ context.Context, sid string, content message.Co
 		text = fmt.Sprint(v)
 	}
 	r.sends[sid] = append(r.sends[sid], text)
+	if r.forwardUnknown {
+		return &message.SendResult{Status: message.SendUnknown}, nil
+	}
 	if sid == r.partialTarget {
 		return &message.SendResult{Status: message.SendPartial, PartResults: []message.PartResult{
 			{Status: message.PartAccepted}, {Status: message.PartRejected},
@@ -75,8 +62,13 @@ func (r *recordTransport) Send(_ context.Context, sid string, content message.Co
 }
 
 func (r *recordTransport) MessageFormats(_ context.Context, _ string) (*message.OutboundDescription, error) {
+	forward := message.SupportUnsupported
+	if r.forwardUnknown {
+		forward = message.SupportSupported
+	}
 	return &message.OutboundDescription{
 		Formats: []message.Format{
+			{Name: "forward", Status: forward},
 			{Name: "text", Status: message.SupportSupported},
 			{Name: "image", Status: message.SupportSupported},
 		},
@@ -187,18 +179,19 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 			}, nil
 		}),
 	}
-	rt := &fakeRuntime{
-		snap: config.Snapshot{
+	rt := runenv.View{
+		Snapshot: config.Snapshot{
 			Fetch: config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}, HTMLMaxPages: 1},
 			Media: config.MediaConfig{SendImages: true, SendVideos: false, Quality: "high", MaxSizeBytes: 5 << 20},
 		},
-		router:     source.NewRouter("nitter", []string{srv.URL}, clients, san),
-		downloader: &media.Downloader{MediaHTTP: offlineMedia, NitterHTTP: clients.Nitter},
-		tempDir:    t.TempDir(),
+		Sanitizer:  san,
+		Router:     source.NewRouter("nitter", []string{srv.URL}, clients, san),
+		Downloader: &media.Downloader{MediaHTTP: offlineMedia, NitterHTTP: clients.Nitter},
+		TempDir:    t.TempDir(),
 	}
 
 	tr := newRecordTransport()
-	svc := NewService(nil, rt, st, delivery.NewService(), nil)
+	svc := NewService(nil, func() runenv.View { return rt }, st, delivery.NewService(), nil)
 	svc.Transport = tr
 
 	group := model.Group{
@@ -222,7 +215,11 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	})
 	mu.Unlock()
 
-	rep1, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "baseline"})
+	manual, msg := ResolveGroupForCheck([]model.Group{group}, group.PushTargets[1], "主订阅")
+	if msg != "" || len(manual.PushTargets) != 1 || manual.PushTargets[0] != group.PushTargets[1] {
+		t.Fatalf("manual targets: %v %s", manual.PushTargets, msg)
+	}
+	rep1, err := svc.RunGroupCheck(ctx, rt, manual, CheckOptions{Manual: true, Reason: "baseline"})
 	if err != nil {
 		t.Fatalf("baseline check failed: %v", err)
 	}
@@ -245,7 +242,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	})
 	mu.Unlock()
 
-	rep2, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "incremental"})
+	rep2, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "incremental"})
 	if err != nil {
 		t.Fatalf("incremental check failed: %v", err)
 	}
@@ -258,27 +255,31 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	}
 
 	// 3) 再次检查同一批内容，不应重复投递。
-	rep3, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "repeat"})
+	group.NotifyNoUpdates = true
+	rep3, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "repeat"})
 	if err != nil {
 		t.Fatalf("repeat check failed: %v", err)
 	}
-	if !rep3.NoUpdates || rep3.Delivered != 0 {
+	if !rep3.NoUpdates || rep3.Delivered != 0 || tr.count(group.PushTargets[0]) != 0 {
 		t.Fatalf("expected no updates on repeat check, got %+v", rep3)
 	}
 
-	// 4) MaxTweetsPerCheck 溢出：一次出现 3 条 bob 新帖，仅推送 2 条，第 3 条记 limit_skipped 且下轮不补发。
+	if _, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Reason: "interval"}); err != nil || tr.count(group.PushTargets[0]) != 1 {
+		t.Fatalf("scheduled no-update notice: %v", err)
+	}
+	// 4) MaxTweetsPerCheck 溢出：alice 在配置中靠前但推文更旧，两位博主共出现 3 条新帖，仅推送 2 条，第 3 条记 limit_skipped 且下轮不补发。
 	mu.Lock()
 	rssByEP["/alice,bob/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
 		{"bob", "2003", "bob newest 3", ""},
 		{"bob", "2002", "bob mid 2", ""},
-		{"bob", "2001", "bob older 1", ""},
+		{"alice", "2001", "alice older 1", ""},
 		{"bob", "1002", "old bob post", ""},
 		{"alice", "1010", "new alice post", ""},
 	})
 	mu.Unlock()
 
 	tr.partialTarget = group.PushTargets[0]
-	rep4, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "overflow"})
+	rep4, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "overflow"})
 	if err != nil {
 		t.Fatalf("overflow check failed: %v", err)
 	}
@@ -296,7 +297,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	if overflowState != "limit_skipped" {
 		t.Fatalf("expected overflow tweet 2001 state=limit_skipped, got %q", overflowState)
 	}
-	rep4Next, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "after-overflow"})
+	rep4Next, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "after-overflow"})
 	if err != nil {
 		t.Fatalf("after-overflow check failed: %v", err)
 	}
@@ -305,15 +306,18 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	}
 
 	// 5) 暂停并恢复后重建基线：停机期间的新帖只更新水位不补发。
-	rt.snap.Groups = []model.Group{group}
-	if _, err := svc.Pause(ctx, rt.snap, "主订阅"); err != nil {
+	rt.Snapshot.Groups = []model.Group{group}
+	if _, err := svc.Pause(ctx, rt.Snapshot, "主订阅"); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
 	paused, err := st.IsPaused(ctx, group.Key())
 	if err != nil || !paused {
 		t.Fatalf("expected group paused=true, got %v err=%v", paused, err)
 	}
-	if _, err := svc.Resume(ctx, rt.snap, "主订阅"); err != nil {
+	if report, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true}); err != nil || !report.Paused {
+		t.Fatalf("manual check bypassed pause: %+v %v", report, err)
+	}
+	if _, err := svc.Resume(ctx, rt.Snapshot, "主订阅"); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	mu.Lock()
@@ -323,7 +327,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 		{"alice", "1010", "new alice post", ""},
 	})
 	mu.Unlock()
-	repResume, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "resume"})
+	repResume, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "resume"})
 	if err != nil {
 		t.Fatalf("resume check failed: %v", err)
 	}
@@ -331,69 +335,166 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 		t.Fatalf("expected 2 rebuilt sources and 0 delivered after resume, got %+v", repResume)
 	}
 
-	// 6) 中断恢复：遗留 prepared 被清理，遗留 sending 转 unknown 且写审计历史，不再重复盲发。
-	if err := st.SetDeliveryState(ctx, group.Key(), "4001", "onebot:inst:group:100", "prepared", "", ""); err != nil {
-		t.Fatalf("seed prepared: %v", err)
+	if _, err := svc.Resume(ctx, rt.Snapshot, ""); err != nil {
+		t.Fatal(err)
 	}
-	if err := st.SetDeliveryState(ctx, group.Key(), "4002", "onebot:inst:group:100", "sending", "", ""); err != nil {
-		t.Fatalf("seed sending: %v", err)
+	if _, err := rawDB.Exec("UPDATE schedule_sources SET last_success=? WHERE group_key=? AND source_key=?", time.Now().Add(-25*time.Hour).Unix(), group.Key(), "bob"); err != nil {
+		t.Fatal(err)
 	}
-	if err := st.RecoverInterrupted(ctx); err != nil {
-		t.Fatalf("recover interrupted: %v", err)
-	}
-	term4001, _ := st.LoadTerminalTargets(ctx, group.Key(), "4001")
-	if len(term4001) != 0 {
-		t.Fatalf("expected prepared 4001 deleted, got %+v", term4001)
-	}
-	term4002, _ := st.LoadTerminalTargets(ctx, group.Key(), "4002")
-	if term4002["onebot:inst:group:100"] != model.DeliveryUnknown {
-		t.Fatalf("expected sending 4002 recovered to unknown, got %+v", term4002)
+	if r, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Reason: "interval"}); err != nil || r.Rebuilt != 1 {
+		t.Fatalf("only stale source should rebuild: %+v %v", r, err)
 	}
 
-	// 7) 仅媒体模式准备失败 3 次耗尽进入 prepare_exhausted，之后不再无限重试。
-	mediaGroup := model.Group{
-		ID:            "grp_media",
-		Name:          "纯图分组",
-		Type:          model.GroupBlogger,
-		Enabled:       true,
-		WatchUsers:    []string{"imguser"},
-		PushTargets:   []string{"telegram:inst:group:200"},
-		FilterReposts: true,
-		MediaMode:     model.MediaModeOnly,
-	}
-	mu.Lock()
-	rssByEP["/imguser/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
-		{"imguser", "5000", "baseline", ""},
-	})
-	mu.Unlock()
-	if _, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true}); err != nil {
-		t.Fatalf("media baseline: %v", err)
-	}
-	mu.Lock()
-	rssByEP["/imguser/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
-		{"imguser", "5001", "broken image post", srv.URL + "/pic/media/fail1.jpg"},
-		{"imguser", "5000", "baseline", ""},
-	})
-	mu.Unlock()
+	t.Run("纯媒体准备重试耗尽", func(t *testing.T) {
+		// 仅媒体模式准备失败 3 次耗尽进入 prepare_exhausted，之后不再无限重试。
+		mediaGroup := model.Group{
+			ID:            "grp_media",
+			Name:          "纯图分组",
+			Type:          model.GroupBlogger,
+			Enabled:       true,
+			WatchUsers:    []string{"imguser"},
+			PushTargets:   []string{"telegram:inst:group:200"},
+			FilterReposts: true,
+			MediaMode:     model.MediaModeOnly,
+		}
+		mu.Lock()
+		rssByEP["/imguser/media/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+			{"imguser", "5000", "baseline", ""},
+		})
+		mu.Unlock()
+		if _, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{Manual: true}); err != nil {
+			t.Fatalf("media baseline: %v", err)
+		}
+		mu.Lock()
+		rssByEP["/imguser/media/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+			{"imguser", "5001", "broken image post", srv.URL + "/pic/media/fail1.jpg"},
+			{"imguser", "5000", "baseline", ""},
+		})
+		mu.Unlock()
 
-	for attempt := 1; attempt <= 3; attempt++ {
-		if _, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true}); err != nil {
-			t.Fatalf("media attempt %d: %v", attempt, err)
+		for attempt := 1; attempt <= 3; attempt++ {
+			if _, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{Manual: true}); err != nil {
+				t.Fatalf("media attempt %d: %v", attempt, err)
+			}
+		}
+		var state5001 string
+		var attempts5001 int
+		if err := rawDB.QueryRow(`SELECT state, prepare_attempts FROM schedule_tweets WHERE group_key = ? AND status_id = '5001'`, mediaGroup.Key()).Scan(&state5001, &attempts5001); err != nil {
+			t.Fatalf("query prepare_exhausted: %v", err)
+		}
+		if state5001 != "prepare_exhausted" || attempts5001 != 3 {
+			t.Fatalf("expected prepare_exhausted after 3 attempts, got state=%q attempts=%d", state5001, attempts5001)
+		}
+		rep4th, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{Manual: true})
+		if err != nil {
+			t.Fatalf("media 4th check: %v", err)
+		}
+		if !rep4th.NoUpdates {
+			t.Fatalf("exhausted media tweet must not retry on 4th check, got %+v", rep4th)
+		}
+	})
+}
+
+// 两个列表同时包含同一批推文。首个合并分块回执未知时，只补发确实未提交的尾部。
+func TestInterruptedForwardAcrossLists(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	type post = struct{ creator, id, title, imgURL string }
+	var posts []post
+	for id := 1016; id >= 1000; id-- {
+		posts = append(posts, post{"nasa", fmt.Sprint(id), fmt.Sprintf("post-%d", id), ""})
+	}
+	body := buildRSS(posts)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	clients, err := network.NewClients(5*time.Second, 5*time.Second, false, "all", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clients.CloseIdleConnections()
+	urls := []string{server.URL}
+	san := network.NewSanitizer(urls, "")
+	view := runenv.View{Router: source.NewRouter("nitter", urls, clients, san), Sanitizer: san}
+	view.Delivery.MergeTweetThreshold = 2
+	svc := NewService(nil, func() runenv.View { return view }, st, delivery.NewService(), nil)
+	tr := newRecordTransport()
+	tr.forwardUnknown = true
+	svc.Transport = tr
+	g := model.Group{ID: "lists", Enabled: true, Type: model.GroupList, WatchLists: []string{"123456789", "987654321"}, PushTargets: []string{"ob:group:1"}, MediaMode: model.MediaModeFull}
+	for _, key := range g.Sources() {
+		if err := st.SaveWatermark(ctx, g.Key(), key, true, []string{"1000"}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	var state5001 string
-	var attempts5001 int
-	if err := rawDB.QueryRow(`SELECT state, prepare_attempts FROM schedule_tweets WHERE group_key = ? AND status_id = '5001'`, mediaGroup.Key()).Scan(&state5001, &attempts5001); err != nil {
-		t.Fatalf("query prepare_exhausted: %v", err)
+	rep, err := svc.RunGroupCheck(ctx, view, g, CheckOptions{Reason: "interval"})
+	if err != nil || rep.Unknown != 15 || rep.Pending != 1 || rep.Failed != 0 {
+		t.Fatalf("first round: %+v %v", rep, err)
 	}
-	if state5001 != "prepare_exhausted" || attempts5001 != 3 {
-		t.Fatalf("expected prepare_exhausted after 3 attempts, got state=%q attempts=%d", state5001, attempts5001)
+	for _, key := range g.Sources() {
+		wm, err := st.GetWatermark(ctx, g.Key(), key)
+		if err != nil || len(wm.AnchorIDs) != 1 || wm.AnchorIDs[0] != "1000" {
+			t.Fatalf("premature progress for %s: %+v %v", key, wm, err)
+		}
 	}
-	rep4th, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true})
-	if err != nil {
-		t.Fatalf("media 4th check: %v", err)
+	if err := st.RecoverInterrupted(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if !rep4th.NoUpdates {
-		t.Fatalf("exhausted media tweet must not retry on 4th check, got %+v", rep4th)
+	tr.forwardUnknown = false
+	rep, err = svc.RunGroupCheck(ctx, view, g, CheckOptions{Reason: "interval"})
+	sends := tr.sends[g.PushTargets[0]]
+	if err != nil || rep.Delivered != 1 || len(sends) != 2 || !strings.Contains(sends[1], "post-1001") {
+		t.Fatalf("retry: %+v %v, sends=%v", rep, err, sends)
+	}
+	for _, key := range g.Sources() {
+		wm, err := st.GetWatermark(ctx, g.Key(), key)
+		if err != nil || len(wm.AnchorIDs) == 0 || wm.AnchorIDs[0] != "1016" {
+			t.Fatalf("missing progress for %s: %+v %v", key, wm, err)
+		}
+	}
+}
+
+func TestRecoverInterruptedDeliveries(t *testing.T) {
+	ctx := context.Background()
+	st, db := openTestStore(t)
+	const key, target = "tech", "ob:group:1"
+	for _, id := range []string{"4001", "4002"} {
+		if err := st.SetDeliveryState(ctx, key, id, target, "prepared", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 整批预标记必须原子提交，任一条尚未准备好就不能开始。
+	if err := st.MarkSending(ctx, key, target, []string{"4001", "missing"}, true); err == nil {
+		t.Fatal("missing record allowed batch to start")
+	}
+	if err := st.MarkSending(ctx, key, target, []string{"4002"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON push_history BEGIN SELECT RAISE(ABORT,'audit failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	rec := store.DeliveryRecord{GroupKey: key, StatusID: "4002", TargetSID: target, DeliveryStatus: model.DeliveryAccepted}
+	if err := st.SaveReceipt(ctx, rec, "ref"); err == nil {
+		t.Fatal("lost audit error")
+	}
+	if _, err := db.Exec("DROP TRIGGER fail_receipt"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"before restart", "after restart"} {
+		if stage == "after restart" {
+			if err := st.RecoverInterrupted(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		retry, err := st.LoadTerminalTargets(ctx, key, "4001")
+		if err != nil || len(retry) != 0 {
+			t.Fatalf("%s: prepared should remain retryable: %v %v", stage, retry, err)
+		}
+		sent, err := st.LoadTerminalTargets(ctx, key, "4002")
+		if err != nil || sent[target] != model.DeliveryUnknown {
+			t.Fatalf("%s: uncertain delivery: %v %v", stage, sent, err)
+		}
 	}
 }

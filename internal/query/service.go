@@ -12,25 +12,16 @@ import (
 	"github.com/AlonaBot/AlonaBot/sdk/message"
 	"github.com/AlonaBot/AlonaBot/sdk/send"
 
-	"github.com/shitianyaa/alonabot-plugin-nitter/internal/config"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/render"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/translate"
 )
 
-const previewDebounceWindow = 90 * time.Second
-
-// RuntimeProvider 返回当前最新的运行态依赖，支持配置热更新时原子切换。
-type RuntimeProvider interface {
-	Snapshot() config.Snapshot
-	Router() *source.Router
-	Downloader() *media.Downloader
-	TempDir() string
-	SanitizeErr(err error) string
-}
+const previewDebounceWindow = time.Minute
 
 // QueryRequest 描述一次手动 /推文 或 /推图 请求（支持用户名、主页链接或单推链接）。
 type QueryRequest struct {
@@ -41,12 +32,12 @@ type QueryRequest struct {
 	Limit          int // <=0 时使用配置默认值
 	MediaOnly      bool
 	MediaFilter    model.MediaKind // "" | MediaImage | MediaVideo
-	Config         config.Snapshot // 已叠加会话 Preset 的快照
+	Config         runenv.View     // 已叠加会话 Preset 的快照
 }
 
 // Service 协调手动查询、冷却限流、推文链接自动解析防抖与三平台投递。
 type Service struct {
-	Runtime    RuntimeProvider
+	Runtime    func() runenv.View
 	Delivery   *delivery.Service
 	Translator translate.Generator
 
@@ -57,7 +48,7 @@ type Service struct {
 }
 
 // NewService 创建查询与链接解析编排服务。
-func NewService(rt RuntimeProvider, del *delivery.Service, tr translate.Generator) *Service {
+func NewService(rt func() runenv.View, del *delivery.Service, tr translate.Generator) *Service {
 	return &Service{
 		Runtime:       rt,
 		Delivery:      del,
@@ -109,7 +100,7 @@ func (s *Service) FetchAndDeliver(ctx context.Context, target ReplyTarget, req Q
 		limit = 20
 	}
 
-	router := s.Runtime.Router()
+	router := req.Config.Router
 	scan := router.FetchBlogger(ctx, user, source.FetchOptions{
 		Count:         limit,
 		MaxPages:      max(req.Config.Fetch.HTMLMaxPages, 2),
@@ -118,7 +109,7 @@ func (s *Service) FetchAndDeliver(ctx context.Context, target ReplyTarget, req Q
 		MediaFilter:   req.MediaFilter,
 	})
 	if scan.Status == model.FetchFailed {
-		errText := s.Runtime.SanitizeErr(scan.Err)
+		errText := req.Config.SanitizeErr(scan.Err)
 		slog.WarnContext(ctx, "手动查询推文失败",
 			"user", user, "media_only", req.MediaOnly, "attempts", scan.Attempts,
 			"elapsed_ms", time.Since(start).Milliseconds(), "error", errText)
@@ -160,10 +151,10 @@ func (s *Service) fetchSingleStatusAndDeliver(ctx context.Context, tr delivery.T
 			return fmt.Sprintf("操作过于频繁，请在 %.0f 秒后再试。", remain.Seconds()), nil
 		}
 	}
-	router := s.Runtime.Router()
+	router := req.Config.Router
 	tw, provider, err := router.ResolveStatus(ctx, link, req.Config.Preview.PreferredSource)
 	if err != nil {
-		errText := s.Runtime.SanitizeErr(err)
+		errText := req.Config.SanitizeErr(err)
 		slog.WarnContext(ctx, "手动解析单推链接失败",
 			"status_id", link.StatusID, "elapsed_ms", time.Since(start).Milliseconds(), "error", errText)
 		return fmt.Sprintf("解析推文失败：%s", errText), nil
@@ -219,7 +210,7 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 		}
 	}
 
-	dl := s.Runtime.Downloader()
+	dl := req.Config.Downloader
 	items := make([]delivery.Item, 0, len(tweets))
 	var cleanups []func()
 	defer func() {
@@ -237,12 +228,12 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 				Quality:        req.Config.Media.Quality,
 				MaxDurationSec: req.Config.Media.MaxVideoDurationSecond,
 				MaxSizeBytes:   req.Config.Media.MaxSizeBytes,
-				TempDir:        s.Runtime.TempDir(),
+				TempDir:        req.Config.TempDir,
 			})
 			cleanups = append(cleanups, cleanup)
 			if dlErr != nil {
 				slog.WarnContext(ctx, "推文媒体下载失败，将继续投递文本",
-					"status_id", tw.ID, "error", s.Runtime.SanitizeErr(dlErr))
+					"status_id", tw.ID, "error", req.Config.SanitizeErr(dlErr))
 			}
 			for _, f := range downloaded {
 				files = append(files, delivery.MediaFile{Kind: f.Kind, Path: f.Path, MIME: f.MIME})
@@ -259,10 +250,8 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 	}
 
 	outcomes := s.Delivery.Deliver(ctx, tr, req.SessionID, items, delivery.Options{
-		MergeThreshold:             req.Config.Delivery.MergeTweetThreshold,
-		ForwardRejectPlainFallback: req.Config.Delivery.ForwardRejectPlainFallback,
-		AllowForwardDirectFallback: true,
-		ItemInterval:               req.Config.Delivery.ManualSendInterval,
+		MergeThreshold: req.Config.Delivery.MergeTweetThreshold,
+		ItemInterval:   req.Config.Delivery.ManualSendInterval,
 	})
 	for _, o := range outcomes {
 		if o.Status == model.DeliveryAccepted || o.Status == model.DeliveryPartial || o.Status == model.DeliveryUnknown {
@@ -273,7 +262,7 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 }
 
 // PreviewLinks 对聊天中合法的推文链接执行自动解析与投递；仅在发送成功后登记防抖。
-func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid string, chatType message.ChatType, chatID string, links []model.StatusLink, cfg config.Snapshot) error {
+func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid string, chatType message.ChatType, chatID string, links []model.StatusLink, cfg runenv.View) error {
 	tr := target.toTransport()
 	if !cfg.Preview.Enabled || len(links) == 0 {
 		return nil
@@ -284,9 +273,9 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 		return nil
 	}
 
-	router := s.Runtime.Router()
-	dl := s.Runtime.Downloader()
-	for _, link := range links {
+	router := cfg.Router
+	dl := cfg.Downloader
+	for _, link := range links[:min(3, len(links))] {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -299,7 +288,7 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 		if err != nil {
 			slog.WarnContext(ctx, "推文链接自动解析失败",
 				"sid", sid, "status_id", link.StatusID, "elapsed_ms", time.Since(start).Milliseconds(),
-				"error", s.Runtime.SanitizeErr(err))
+				"error", cfg.SanitizeErr(err))
 			continue
 		}
 		if cfg.Query.FilterSensitive && tw.Sensitive {
@@ -324,11 +313,11 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 			Quality:        cfg.Media.Quality,
 			MaxDurationSec: cfg.Media.MaxVideoDurationSecond,
 			MaxSizeBytes:   cfg.Media.MaxSizeBytes,
-			TempDir:        s.Runtime.TempDir(),
+			TempDir:        cfg.TempDir,
 		})
 		if dlErr != nil {
 			slog.WarnContext(ctx, "推文链接媒体下载失败，将继续投递文本",
-				"status_id", tw.ID, "error", s.Runtime.SanitizeErr(dlErr))
+				"status_id", tw.ID, "error", cfg.SanitizeErr(dlErr))
 		}
 		files := make([]delivery.MediaFile, 0, len(downloaded))
 		for _, f := range downloaded {

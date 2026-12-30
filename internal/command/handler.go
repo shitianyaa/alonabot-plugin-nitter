@@ -51,7 +51,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 
 	// 2. 管理员运维指令（7 条）
 	p.Command("推文检查").Description("立即检查指定分组并推送新帖：/推文检查 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
-		snap := subSvc.Runtime.Snapshot()
+		snap := subSvc.Runtime()
 		group, msg := subscription.ResolveGroupForCheck(snap.Groups, c.Session(), strings.TrimSpace(a.Raw))
 		if msg != "" {
 			return c.Reply(msg)
@@ -61,13 +61,13 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 			Reason: "manual_command",
 		})
 		if err != nil {
-			return c.Reply("检查失败：" + subSvc.Runtime.SanitizeErr(err))
+			return c.Reply("检查失败：" + snap.SanitizeErr(err))
 		}
 		return c.Reply(report.FormatSummary())
 	})
 
 	p.Command("推文暂停").Description("暂停指定分组或全部推文推送：/推文暂停 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
-		msg, err := subSvc.Pause(c, subSvc.Runtime.Snapshot(), a.Raw)
+		msg, err := subSvc.Pause(c, subSvc.Runtime().Snapshot, a.Raw)
 		if err != nil {
 			return err
 		}
@@ -75,7 +75,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 	})
 
 	p.Command("推文恢复").Description("恢复推文推送并重建基线：/推文恢复 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
-		msg, err := subSvc.Resume(c, subSvc.Runtime.Snapshot(), a.Raw)
+		msg, err := subSvc.Resume(c, subSvc.Runtime().Snapshot, a.Raw)
 		if err != nil {
 			return err
 		}
@@ -83,7 +83,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 	})
 
 	p.Command("推文清理").Description("重置指定分组或全部分组的已读进度与水位：/推文清理 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
-		msg, err := subSvc.ClearProgress(c, subSvc.Runtime.Snapshot(), a.Raw)
+		msg, err := subSvc.ClearProgress(c, subSvc.Runtime().Snapshot, a.Raw)
 		if err != nil {
 			return err
 		}
@@ -135,7 +135,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		if len(fields) >= 2 {
 			groupName = strings.Join(fields[1:], " ")
 		}
-		msg, err := subSvc.ImportBloggers(subSvc.Runtime.Snapshot(), []string{usersSpec}, groupName)
+		msg, err := subSvc.ImportBloggers(subSvc.Runtime().Snapshot, []string{usersSpec}, groupName)
 		if err != nil {
 			return c.Reply("导入失败：" + err.Error())
 		}
@@ -143,7 +143,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 	})
 
 	p.Command("博主导出").Description("导出指定或全部博主分组订阅清单：/博主导出 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
-		return c.Reply(subSvc.ExportBloggers(subSvc.Runtime.Snapshot(), a.Raw))
+		return c.Reply(subSvc.ExportBloggers(subSvc.Runtime().Snapshot, a.Raw))
 	})
 }
 
@@ -174,7 +174,8 @@ func handleManualQuery(c *sdk.CommandContext, svc *query.Service, raw string, me
 		}
 	}
 
-	snap := config.OverlaySession(svc.Runtime.Snapshot(), c.Config())
+	snap := svc.Runtime()
+	snap.Snapshot = config.OverlaySession(snap.Snapshot, c.Config())
 	tr := query.ReplyTarget{
 		SendFn: func(content message.Content, opts ...send.Options) (*message.SendResult, error) {
 			return c.Send(content, opts...)

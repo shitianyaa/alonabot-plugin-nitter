@@ -18,9 +18,11 @@ internal/translate: internal/model
 internal/render: internal/model
 internal/delivery: internal/model internal/render
 
+internal/runenv: internal/config internal/media internal/network internal/source
+
 # L3: 用例编排层（查询预览 vs 订阅调度）
-internal/query: internal/config internal/delivery internal/media internal/model internal/render internal/source internal/translate
-internal/subscription: internal/config internal/delivery internal/media internal/model internal/render internal/source internal/store internal/translate
+internal/query: internal/runenv internal/delivery internal/media internal/model internal/render internal/source internal/translate
+internal/subscription: internal/runenv internal/config internal/delivery internal/media internal/model internal/render internal/source internal/store internal/translate
 
 # L4: 聊天命令与被动预览薄入口（入口之间互不引用）
 internal/command: internal/config internal/model internal/query internal/render internal/subscription

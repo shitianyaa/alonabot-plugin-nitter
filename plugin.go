@@ -22,6 +22,7 @@ import (
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/preview"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/query"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/store"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/subscription"
@@ -38,11 +39,8 @@ var (
 )
 
 type runtimeBundle struct {
-	snapshot   config.Snapshot
-	clients    *network.Clients
-	router     *source.Router
-	downloader *media.Downloader
-	sanitizer  *network.Sanitizer
+	view    runenv.View
+	clients *network.Clients
 }
 
 type runtimeHolder struct {
@@ -51,42 +49,15 @@ type runtimeHolder struct {
 	activated atomic.Bool
 }
 
-func (h *runtimeHolder) Snapshot() config.Snapshot {
+func (h *runtimeHolder) current() runenv.View {
+	var v runenv.View
 	if b := h.bundle.Load(); b != nil {
-		return b.snapshot
+		v = b.view
 	}
-	return config.Snapshot{}
-}
-
-func (h *runtimeHolder) Router() *source.Router {
-	if b := h.bundle.Load(); b != nil {
-		return b.router
+	if dir := h.tempDir.Load(); dir != nil {
+		v.TempDir = *dir
 	}
-	return nil
-}
-
-func (h *runtimeHolder) Downloader() *media.Downloader {
-	if b := h.bundle.Load(); b != nil {
-		return b.downloader
-	}
-	return nil
-}
-
-func (h *runtimeHolder) TempDir() string {
-	if p := h.tempDir.Load(); p != nil {
-		return *p
-	}
-	return ""
-}
-
-func (h *runtimeHolder) SanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	if b := h.bundle.Load(); b != nil && b.sanitizer != nil {
-		return b.sanitizer.Error(err)
-	}
-	return err.Error()
+	return v
 }
 
 func (h *runtimeHolder) apply(cfg sdkconfig.Config) error {
@@ -112,13 +83,10 @@ func (h *runtimeHolder) apply(cfg sdkconfig.Config) error {
 	if vxBaseURLOverride != "" && router.Vx != nil {
 		router.Vx.BaseURL = vxBaseURLOverride
 	}
-	next := &runtimeBundle{
-		snapshot:   snap,
-		clients:    clients,
-		router:     router,
-		downloader: &media.Downloader{MediaHTTP: clients.Media, NitterHTTP: clients.Nitter},
-		sanitizer:  san,
-	}
+	next := &runtimeBundle{clients: clients, view: runenv.View{
+		Snapshot: snap, Router: router, Sanitizer: san,
+		Downloader: &media.Downloader{MediaHTTP: clients.Media, NitterHTTP: clients.Nitter},
+	}}
 	prev := h.bundle.Swap(next)
 	if prev != nil && prev.clients != nil {
 		prev.clients.CloseIdleConnections()
@@ -142,8 +110,8 @@ func New() *sdk.Plugin {
 	transGen := translate.SDKGenerator{}
 	st := store.DB{}
 
-	qSvc := query.NewService(rt, delSvc, transGen)
-	subSvc := subscription.NewService(p, rt, st, delSvc, transGen)
+	qSvc := query.NewService(rt.current, delSvc, transGen)
+	subSvc := subscription.NewService(p, rt.current, st, delSvc, transGen)
 
 	p.OnConfigLoad(config.PrepareGroupIDs)
 
@@ -152,7 +120,7 @@ func New() *sdk.Plugin {
 			slog.ErrorContext(ctx, "推文订阅插件配置校验失败", "error", err)
 			return err
 		}
-		snap := rt.Snapshot()
+		snap := rt.current().Snapshot
 		slog.InfoContext(ctx, "推文订阅插件已启动",
 			"backend", snap.Fetch.Backend,
 			"instances", len(snap.Fetch.Instances),
@@ -167,7 +135,7 @@ func New() *sdk.Plugin {
 			slog.WarnContext(ctx, "推文订阅配置热重载校验失败，保持旧配置", "error", err)
 			return err
 		}
-		snap := rt.Snapshot()
+		snap := rt.current().Snapshot
 		slog.InfoContext(ctx, "推文订阅配置热重载完成",
 			"backend", snap.Fetch.Backend,
 			"instances", len(snap.Fetch.Instances),
@@ -175,7 +143,7 @@ func New() *sdk.Plugin {
 			"preview_enabled", snap.Preview.Enabled,
 		)
 		if rt.activated.Load() {
-			if err := subSvc.SyncTasks(ctx, snap.Groups); err != nil {
+			if err := subSvc.SyncTasks(ctx); err != nil {
 				slog.WarnContext(ctx, "配置热重载后同步定时任务失败", "error", err)
 			}
 		}
@@ -192,8 +160,7 @@ func New() *sdk.Plugin {
 		if err := st.RecoverInterrupted(ctx); err != nil {
 			slog.WarnContext(ctx, "启动恢复中断投递状态失败", "error", err)
 		}
-		snap := rt.Snapshot()
-		if err := subSvc.SyncTasks(ctx, snap.Groups); err != nil {
+		if err := subSvc.SyncTasks(ctx); err != nil {
 			slog.WarnContext(ctx, "插件激活时同步定时任务失败", "error", err)
 		}
 	})

@@ -29,7 +29,8 @@ func Register(p *sdk.Plugin, svc *query.Service) {
 			return nil
 		}
 
-		snap := config.OverlaySession(svc.Runtime.Snapshot(), c.Config())
+		snap := svc.Runtime()
+		snap.Snapshot = config.OverlaySession(snap.Snapshot, c.Config())
 		if !snap.Preview.Enabled {
 			slog.DebugContext(c, "推文链接自动解析未开启，已跳过", "sid", c.Session(), "links", len(links))
 			return nil

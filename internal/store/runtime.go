@@ -201,20 +201,6 @@ func (d DB) GetSourceState(ctx context.Context, groupKey, sourceKey string) (Sou
 	return st, nil
 }
 
-// MarkGroupNeedsRecovery 标记分组（或全部分组）所有来源下次检查先重建基线，避免暂停恢复后补发积压历史。
-func (d DB) MarkGroupNeedsRecovery(ctx context.Context, groupKey string) error {
-	db, err := d.conn(ctx)
-	if err != nil {
-		return err
-	}
-	if groupKey == "" {
-		_, err = db.ExecContext(ctx, `UPDATE schedule_sources SET pending_recovery = 1`)
-		return err
-	}
-	_, err = db.ExecContext(ctx, `UPDATE schedule_sources SET pending_recovery = 1 WHERE group_key = ?`, groupKey)
-	return err
-}
-
 // LoadSeenSet 返回指定来源已见推文集合（status_id -> handled）。
 func (d DB) LoadSeenSet(ctx context.Context, groupKey, sourceKey string) (map[string]bool, error) {
 	db, err := d.conn(ctx)
@@ -388,11 +374,47 @@ func (d DB) LoadTerminalTargets(ctx context.Context, groupKey, statusID string) 
 		if err := rows.Scan(&sid, &st); err != nil {
 			return nil, err
 		}
-		if st != "prepared" && st != "sending" {
+		// 同组检查串行。上轮中断后即使尚未重启，也不能盲目重发已提交的消息。
+		if st == "sending" {
+			out[sid] = model.DeliveryUnknown
+		} else if model.DeliveryStatus(st).Terminal() {
 			out[sid] = model.DeliveryStatus(st)
 		}
 	}
 	return out, rows.Err()
+}
+
+// MarkSending 在一次事务中只更新即将提交的消息。合并转发明确被拒降级时恢复为待发送。
+func (d DB) MarkSending(ctx context.Context, groupKey, target string, ids []string, sending bool) error {
+	db, err := d.conn(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	from, to := "prepared", "sending"
+	if !sending {
+		from, to = to, from
+	}
+	for _, id := range ids {
+		res, err := tx.ExecContext(ctx, "UPDATE schedule_delivery SET state=?,updated_at=? WHERE group_key=? AND target_sid=? AND status_id=? AND state=?", to, time.Now().Unix(), groupKey, target, id, from)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return errors.New("投递状态不符合预期，停止提交")
+		}
+	}
+	return tx.Commit()
+}
+
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 // SetDeliveryState 更新逐目标投递状态（prepared -> sending -> 终态）。
@@ -401,7 +423,11 @@ func (d DB) SetDeliveryState(ctx context.Context, groupKey, statusID, targetSID,
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `
+	return setState(ctx, db, groupKey, statusID, targetSID, state, messageRef, errText)
+}
+
+func setState(ctx context.Context, db executor, groupKey, statusID, targetSID, state, messageRef, errText string) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO schedule_delivery (group_key, status_id, target_sid, state, message_ref, err_text, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(group_key, status_id, target_sid) DO UPDATE SET
@@ -420,13 +446,37 @@ func (d DB) RecordPushHistory(ctx context.Context, rec DeliveryRecord) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `
+	return addHistory(ctx, db, rec)
+}
+
+func addHistory(ctx context.Context, db executor, rec DeliveryRecord) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO push_history (group_key, source_key, status_id, status_url, target_sid, delivery_status, delivery_error, pushed_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.GroupKey, rec.SourceKey, rec.StatusID, rec.StatusURL, rec.TargetSID,
 		string(rec.DeliveryStatus), rec.DeliveryError, time.Now().Unix(),
 	)
 	return err
+}
+
+// SaveReceipt 原子记录平台回执和审计历史。提交失败时保留 sending 以避免盲目重发。
+func (d DB) SaveReceipt(ctx context.Context, rec DeliveryRecord, ref string) error {
+	db, err := d.conn(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setState(ctx, tx, rec.GroupKey, rec.StatusID, rec.TargetSID, string(rec.DeliveryStatus), ref, rec.DeliveryError); err != nil {
+		return err
+	}
+	if err := addHistory(ctx, tx, rec); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ClearProgress 重置指定分组（或空字符串表示全部分组）的已读进度、水位与调度状态。
@@ -456,23 +506,39 @@ func (d DB) ClearProgress(ctx context.Context, groupKey string) error {
 	return tx.Commit()
 }
 
-// SetPaused 设置全局（PauseScopeAll）或单个分组的暂停开关。
-func (d DB) SetPaused(ctx context.Context, scopeKey string, paused bool) error {
+// Pause 暂停指定作用域。
+func (d DB) Pause(ctx context.Context, scopeKey string) error {
 	db, err := d.conn(ctx)
 	if err != nil {
 		return err
 	}
-	val := 0
-	if paused {
-		val = 1
-	}
-	_, err = db.ExecContext(ctx, `
-		INSERT INTO group_pause (scope_key, paused, updated_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(scope_key) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at`,
-		scopeKey, val, time.Now().Unix(),
-	)
+	_, err = db.ExecContext(ctx, `INSERT INTO group_pause (scope_key,paused,updated_at) VALUES (?,1,?)
+        ON CONFLICT(scope_key) DO UPDATE SET paused=1,updated_at=excluded.updated_at`, scopeKey, time.Now().Unix())
 	return err
+}
+
+// Resume 在同一事务内标记原先被暂停的来源并解除暂停。重复恢复不影响正常分组的水位。
+func (d DB) Resume(ctx context.Context, scopeKey string) error {
+	db, err := d.conn(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	all := scopeKey == PauseScopeAll
+	if _, err := tx.ExecContext(ctx, `UPDATE schedule_sources SET pending_recovery=1
+        WHERE (? OR group_key=?) AND EXISTS (
+            SELECT 1 FROM group_pause WHERE paused=1 AND (scope_key=group_key OR (? AND scope_key=?))
+        )`, all, scopeKey, all, PauseScopeAll); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM group_pause WHERE ? OR scope_key=?", all, scopeKey); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // IsPaused 判断全局或指定分组当前是否处于暂停状态。
