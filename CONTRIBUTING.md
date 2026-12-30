@@ -23,22 +23,37 @@ sh scripts/setup.sh
 
 ### 测试说明
 
-- 常规单元测试全部使用本地 mock 数据，不访问真实外网。
+- 常规测试在本地运行，优先使用本地 HTTP 服务、SQLite 和嵌入式 Core，不依赖公网接口或私人镜像。
 - `plugin_test.go` 中的端到端用例基于内嵌 Core（`plugintest`），在 Linux/macOS 默认运行（Windows 因上游 v0.8.0 `reply_store.go` 驱动器路径 URI 问题自动跳过，CI 会在 Ubuntu 上完整运行）。
 - 如需对接自建 Nitter/Shitter 镜像站做真实联调，可准备本地 `.env` 文件（切勿提交），运行：
 
 ```sh
-NITTER_TEST_ENV_FILE=/path/to/.env go test -tags=live -v -run TestLiveMirrorAndPublicResolvers .
+NITTER_TEST_ENV_FILE=.env go test -tags=live -count=1 -v -run TestLiveMirrorAndPublicResolvers .
 ```
+
+联调使用本地文件的 `NITTER_PROBE_INSTANCE` 和可选的 `NITTER_PROBE_LIST_ID`。可通过 `NITTER_PROBE_USER` 和 `NITTER_PROBE_STATUS_URL` 指定博主和单帖，省略单帖时取首条样本。日志分别记录首选和实际解析源。普通检查不访问这些外部服务。
 
 ## 修改与提交
 
-1. 从最新的 `main` 新建分支（如 `feat/主题`、`fix/主题`、`refactor/主题`），单个 PR 聚焦一件事。
-2. 按[架构说明](docs/architecture.md)归位代码；新增内部包时同步更新 `scripts/layers.txt`。
-3. 指令、配置或行为变化同步更新 `README.md` 与 [docs/usage.md](docs/usage.md)；用户可感知的变更记录到 `CHANGELOG.md` 对应版本章节。
-4. 提交前运行 `sh scripts/check.sh`（以及条件允许时的 `sh scripts/test.sh -race -count=1`）。
+1. 延续已有任务分支。新任务通常从最新的 `main` 建分支，同一个 PR 聚焦一个目标。
+2. 按[架构说明](docs/architecture.md)归位代码，新增内部包时同步更新 `scripts/layers.txt`。
+3. 指令、配置或行为变化同步更新相关使用文档。确定发布版本后再更新 `CHANGELOG.md` 和 `plugin.yaml`，不添加未发布占位章节。
+4. 功能改动提交前运行 `sh scripts/check.sh`。并发或状态机变更在支持 CGO 的环境补跑 `sh scripts/test.sh -race -count=1`。仅改文档时核对内容和链接即可。
 
 提交与 PR 标题建议使用 `type(scope): 摘要`（如 `feat(source): 补充新镜像解析`、`fix(delivery): 修复相册分组上限`）。
+
+## 本地打包
+
+在仓库根目录从已验证的干净提交构建。以 Linux amd64 为例，选择新的输出目录，保留已有测试包。
+
+```sh
+out="build/$(git rev-parse --short HEAD)"
+mkdir -p build && mkdir "$out" &&
+  sh scripts/alonabot.sh pack . --target linux/amd64 --out "$out" &&
+  (cd "$out" && sha256sum *.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+```
+
+核对包内 `plugin.yaml` 的版本、入口和目标平台，确认 `component` 具有可执行权限，并用 `go version -m` 检查实际编译平台。本地打包不需要修改版本或触发 GitHub Actions。
 
 ## 工作流与发布
 
