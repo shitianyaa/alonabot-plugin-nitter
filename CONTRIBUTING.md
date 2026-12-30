@@ -42,7 +42,7 @@ NITTER_TEST_ENV_FILE=/path/to/.env go test -tags=live -v -run TestLiveMirrorAndP
 
 ## 工作流与发布
 
-仓库配置了两个 GitHub Actions 工作流：
+自动检查只由 Go 功能源码、Go 模块文件、插件清单、配置 Schema 或 i18n 资源变更触发。仅修改文档、工作流、脚本或测试时，推送和 PR 都不会启动工作流。手动触发不受此限制。
 
 - **CI（`.github/workflows/ci.yml`）**：PR 直接触发，推送到 `main` 或手动打包时由 Release 调用。检查包括格式检查、分层检查、`go vet`、`go mod tidy -diff`、`-race` 测试与 `alonabot check .`；存在 `CHANGELOG.md` 时同步校验 `plugin.yaml` 版本号与对应 `## v<version>` 章节。
 - **Release（`.github/workflows/release.yml`）**：

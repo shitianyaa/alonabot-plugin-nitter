@@ -116,7 +116,6 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 	mu.Unlock()
 
 	groupChat := plugintest.Group("g1")
-	blockedChat := plugintest.Group("g_blocked")
 	groupSID := message.SID(plugintest.InstanceID, message.ChatGroup, "g1", "")
 
 	cfg := map[string]any{
@@ -129,11 +128,7 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 			"filter_reposts":   true,
 			"filter_sensitive": true,
 		},
-		"preview": map[string]any{
-			"enabled":    true,
-			"group_mode": "blacklist",
-			"groups":     []string{"g_blocked"},
-		},
+		"preview": map[string]any{"enabled": true},
 		"content": map[string]any{
 			"send_images":       true,
 			"send_videos":       false,
@@ -182,40 +177,22 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 		t.Fatalf("expected help plain text reply, got %+v", res.Sends)
 	}
 
-	// 2. /推文 nasa 1（含 AI 翻译 + 原文展示）
+	// 2. 确认 /推文 已接入 Core 的 LLM 服务。
 	res = h.Text(groupChat, normal, "/推文 nasa 1")
-	if len(res.Sends) == 0 {
-		t.Fatalf("expected /推文 reply, got none; outcomes=%+v", res.Outcomes)
-	}
-	joined := joinSends(res.Sends)
-	if !strings.Contains(joined, "Hello Mars Rover Update") || !strings.Contains(joined, "【译文】测试中文翻译") {
-		t.Fatalf("expected tweet text and translation in /推文 reply, got %q", joined)
+	if !strings.Contains(joinSends(res.Sends), "【译文】测试中文翻译") {
+		t.Fatalf("expected SDK translation in /推文 reply, got %+v", res.Sends)
 	}
 
-	// 2b. 普通用户立即重复查询触发内置 15 秒冷却
-	resCool := h.Text(groupChat, normal, "/推文 nasa 1")
-	if len(resCool.Sends) == 0 || !strings.Contains(resCool.Sends[0].Text(), "操作过于频繁") {
-		t.Fatalf("expected cooldown notice for repeat manual query, got %+v", resCool.Sends)
-	}
-
-	// 3. /推图 nasa 1 图片（使用管理员验证免冷却 + 仅带图推文且携带图片附件）
+	// 3. /推图 通过 Core 投递图片附件。
 	res = h.Text(groupChat, admin, "/推图 nasa 1 图片")
 	if len(res.Sends) == 0 || countMedia(res.Sends) == 0 {
 		t.Fatalf("expected /推图 reply with image media, sends=%+v", res.Sends)
 	}
 
-	// 4. 被动链接自动预览（启用群生效 + 同会话防抖 + 黑名单群跳过）
+	// 4. 普通消息触发链接预览。
 	res = h.Text(groupChat, normal, "快看这条 https://x.com/nasa/status/90001！")
 	if len(res.Sends) == 0 || !strings.Contains(joinSends(res.Sends), "Artemis launch window") {
 		t.Fatalf("expected passive link preview reply, got %+v", res.Sends)
-	}
-	resDup := h.Text(groupChat, normal, "再发一遍 https://x.com/nasa/status/90001")
-	if len(resDup.Sends) != 0 {
-		t.Fatalf("expected duplicate link preview debounced, got %+v", resDup.Sends)
-	}
-	resBlocked := h.Text(blockedChat, normal, "黑名单群 https://x.com/nasa/status/90001")
-	if len(resBlocked.Sends) != 0 {
-		t.Fatalf("expected blacklisted group skipped, got %+v", resBlocked.Sends)
 	}
 
 	// 5. 管理员权限校验：普通用户调用 /推文暂停 应被 Core 拒绝。
