@@ -44,9 +44,9 @@ NITTER_TEST_ENV_FILE=/path/to/.env go test -tags=live -v -run TestLiveMirrorAndP
 
 自动检查只由 Go 功能源码、Go 模块文件、插件清单、配置 Schema 或 i18n 资源变更触发。仅修改文档、工作流、脚本或测试时，推送和 PR 都不会启动工作流。手动触发不受此限制。
 
-- **CI（`.github/workflows/ci.yml`）**：PR 直接触发，推送到 `main` 或手动打包时由 Release 调用。检查包括格式检查、分层检查、`go vet`、`go mod tidy -diff`、`-race` 测试与 `alonabot check .`；存在 `CHANGELOG.md` 时同步校验 `plugin.yaml` 版本号与对应 `## v<version>` 章节。
+- **CI（`.github/workflows/ci.yml`）**：PR 直接触发，推送到 `main` 或手动打包时由 Release 调用。检查包括格式检查、分层检查、`go vet`、`go mod tidy -diff`、`-race` 测试与 `alonabot check .`；同步校验 `plugin.yaml` 版本号与对应 `## v<version>` 章节。
 - **Release（`.github/workflows/release.yml`）**：
   打包任务依赖同一提交的 CI 检查，检查失败或取消时不会打包或发布。
 
-  1. 升级 `plugin.yaml` 的 `version` 并补充 `CHANGELOG.md` 同名章节，合入 `main` 后自动构建五平台安装包、在 Linux Core 中实装激活验证并发布正式 Release（同版本已发布时自动跳过）。
+  1. 功能代码合入 main 且 CI 通过后，比较整次推送前后的 CHANGELOG.md 顶部版本。仅版本递增且与 plugin.yaml 一致时自动构建五平台安装包，在 Linux Core 中实装激活验证并发布正式 Release。已有同名标签或发行版时停止。
   2. 也可在 GitHub Actions 手动触发 `Release` 工作流，选择 `artifact`（仅上传产物，支持单平台或五平台）、`prerelease`（预发布）或 `release`（正式发布）。

@@ -50,9 +50,10 @@ jobs:
             echo "::error::plugin.yaml 的 version ($version) 必须是正式语义化版本 X.Y.Z"
             exit 1
           fi
-          if [[ ! -f CHANGELOG.md ]]; then
-            echo "::notice::仓库尚未添加 CHANGELOG.md，暂跳过更新日志条目核对"
-            exit 0
+          latest=$(sh scripts/latest-version.sh < CHANGELOG.md)
+          if [[ "$latest" != "v$version" ]]; then
+            echo "::error::CHANGELOG.md 顶部版本与 plugin.yaml 不一致"
+            exit 1
           fi
           sh scripts/release-notes.sh "v$version" > "$RUNNER_TEMP/notes.md"
           if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then

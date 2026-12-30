@@ -55,12 +55,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: 确定构建与发布模式
         id: plan
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
           INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
           INPUT_TARGETS: ${{ inputs.targets }}
         run: |
@@ -83,22 +85,26 @@ jobs:
 
           if [[ "$mode" == "release" ]]; then
             release_tag="v$version"
-            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              previous=$(git show "$BEFORE_SHA:CHANGELOG.md" | sh scripts/latest-version.sh)
+              current=$(sh scripts/latest-version.sh < CHANGELOG.md)
+              if [[ "$previous" == "$current" ]]; then
                 echo "should_build=false" >> "$GITHUB_OUTPUT"
-                echo "版本 \`$release_tag\` 已发布，本次合入未升版本号，已自动跳过构建与发布。" >> "$GITHUB_STEP_SUMMARY"
+                echo "CHANGELOG.md 版本未变化，跳过打包和发布。" >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
-              echo "::error::Release $release_tag 已存在，请先更新 plugin.yaml 版本号"
+              if [[ "$current" != "$release_tag" ]] || ! printf '%s\n' "$previous" "$current" | sort -V -C; then
+                echo "::error::CHANGELOG.md 顶部版本必须递增且与 plugin.yaml 一致"
+                exit 1
+              fi
+            fi
+            if git show-ref --verify --quiet "refs/tags/$release_tag"; then
+              echo "::error::标签 $release_tag 已存在，禁止覆盖已有版本"
               exit 1
             fi
-            if [[ ! -f CHANGELOG.md ]]; then
-              if [[ "$EVENT_NAME" == "push" ]]; then
-                echo "should_build=false" >> "$GITHUB_OUTPUT"
-                echo "仓库尚未添加 \`CHANGELOG.md\`，本次合入已自动跳过正式发布。如需构建安装包请手动触发 Release 工作流并选择 artifact 模式。" >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-              echo "::error::缺少 CHANGELOG.md，无法发布正式版 $release_tag"
+            releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName')
+            if grep -Fxq "$release_tag" <<< "$releases"; then
+              echo "::error::Release $release_tag 已存在"
               exit 1
             fi
             sh scripts/release-notes.sh "$release_tag" > "$RUNNER_TEMP/notes.md"
