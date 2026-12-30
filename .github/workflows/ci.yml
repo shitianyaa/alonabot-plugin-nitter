@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: AlonaBot/AlonaBot/.github/actions/go-environment@1cdbd89e0eb5ad1287e88bd00dc26204466b7cf9
+      - uses: AlonaBot/AlonaBot/.github/actions/prepare-sdk-cli@1cdbd89e0eb5ad1287e88bd00dc26204466b7cf9
+      - name: 检查格式、依赖方向和静态错误
+        run: sh scripts/check.sh --fast
+      - name: 检查依赖与竞态测试
+        run: |
+          go mod verify
+          go mod tidy -diff
+          sh scripts/test.sh -race -count=1
+      - name: 核对插件清单与配置 Schema
+        run: alonabot check .
+      - name: 核对版本号与更新日志
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '$1 == "version:" {print $2}' plugin.yaml)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::plugin.yaml 的 version ($version) 必须是正式语义化版本 X.Y.Z"
+            exit 1
+          fi
+          if [[ ! -f CHANGELOG.md ]]; then
+            echo "::notice::仓库尚未添加 CHANGELOG.md，暂跳过更新日志条目核对"
+            exit 0
+          fi
+          awk -v tag="v$version" '
+            /^## / { selected = ($0 == "## " tag); next }
+            selected { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md 缺少 v$version 的更新内容"
+            exit 1
+          fi

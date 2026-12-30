@@ -1,0 +1,295 @@
+{
+  "fetch": {
+    "type": "object",
+    "description": "Fetch & Proxy",
+    "hint": "Tweet data sources, self-hosted Nitter/Shitter URLs, and outbound proxy.",
+    "reload": "hot",
+    "items": {
+      "backend": {
+        "type": "string",
+        "description": "Blogger Fetch Backend",
+        "default": "mix",
+        "options": ["mix", "nitter", "fx"],
+        "labels": ["Mix (FxTwitter + Nitter fallback)", "Self-hosted Nitter/Shitter only", "FxTwitter only"],
+        "hint": "List groups always use self-hosted Nitter/Shitter instances. Sensitive filtering requires FxTwitter.",
+        "reload": "hot"
+      },
+      "instances": {
+        "type": "list",
+        "description": "Self-hosted Nitter / Shitter URLs",
+        "default": [],
+        "hint": "One trusted base URL per item, including any secret path prefix (e.g. http://nitter:8080/my-key).",
+        "reload": "hot"
+      },
+      "http_proxy_enabled": {
+        "type": "bool",
+        "description": "Enable Outbound HTTP Proxy",
+        "default": false,
+        "reload": "hot"
+      },
+      "http_proxy_scope": {
+        "type": "string",
+        "description": "Proxy Scope",
+        "default": "all",
+        "options": ["all", "api", "nitter"],
+        "labels": ["All requests & media", "Public APIs & media only (Fx/Vx/xdown)", "Self-hosted Nitter/Shitter only"],
+        "condition": {"http_proxy_enabled": true},
+        "reload": "hot"
+      },
+      "http_proxy_url": {
+        "type": "string",
+        "description": "Proxy URL",
+        "required": true,
+        "hint": "HTTP/HTTPS/SOCKS5 proxy URL such as http://127.0.0.1:7890.",
+        "condition": {"http_proxy_enabled": true},
+        "reload": "hot"
+      }
+    }
+  },
+  "query": {
+    "type": "object",
+    "description": "Manual Query",
+    "hint": "Defaults for /推文, /推图, and sensitive filtering for manual query & link auto-parse.",
+    "reload": "hot",
+    "items": {
+      "default_limit": {
+        "type": "int",
+        "description": "Default Tweet Count",
+        "default": 5,
+        "slider": {"min": 1, "max": 20, "step": 1},
+        "profile": true,
+        "reload": "hot"
+      },
+      "filter_reposts": {
+        "type": "bool",
+        "description": "Filter Pure Reposts",
+        "default": true,
+        "profile": true,
+        "reload": "hot"
+      },
+      "filter_sensitive": {
+        "type": "bool",
+        "description": "Filter Sensitive Tweets (Manual & Link Parse)",
+        "default": true,
+        "profile": true,
+        "reload": "hot"
+      }
+    }
+  },
+  "preview": {
+    "type": "object",
+    "description": "Tweet Link Auto-Parse",
+    "hint": "Automatically parse X/Twitter status links sent in chat.",
+    "reload": "hot",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "Enable Tweet Link Auto-Parse",
+        "default": false,
+        "profile": true,
+        "reload": "hot"
+      },
+      "group_mode": {
+        "type": "string",
+        "description": "Group Chat Filter Mode",
+        "default": "all",
+        "options": ["all", "blacklist", "whitelist"],
+        "labels": ["Allow all groups", "Blacklist", "Whitelist"],
+        "condition": {"enabled": true},
+        "reload": "hot"
+      },
+      "groups": {
+        "type": "list",
+        "description": "Group List",
+        "default": [],
+        "hint": "Select existing group chats directly.",
+        "options_from": {"source": "core.chats", "filter": {"chat_type": "group"}},
+        "condition": {"enabled": true},
+        "reload": "hot"
+      }
+    }
+  },
+  "content": {
+    "type": "object",
+    "description": "Media & Translation",
+    "hint": "Image/video attachment switches and AI translation settings.",
+    "reload": "hot",
+    "items": {
+      "send_images": {
+        "type": "bool",
+        "description": "Send Images",
+        "default": true,
+        "reload": "hot"
+      },
+      "send_videos": {
+        "type": "bool",
+        "description": "Send Videos / GIFs",
+        "default": false,
+        "reload": "hot"
+      },
+      "translate_enabled": {
+        "type": "bool",
+        "description": "Translate Manual Queries & Link Auto-Parse",
+        "default": false,
+        "profile": true,
+        "reload": "hot"
+      },
+      "translate_model": {
+        "type": "string",
+        "description": "Translation Model",
+        "default": "",
+        "hint": "Leave empty to use the Agent default model.",
+        "options_from": {"source": "@agent/ai.models"},
+        "reload": "hot"
+      }
+    }
+  },
+  "push": {
+    "type": "object",
+    "description": "Scheduled Subscriptions",
+    "hint": "Manage blogger and public list subscription groups.",
+    "reload": "hot",
+    "items": {
+      "tweet_groups": {
+        "type": "template_list",
+        "description": "Subscription Groups",
+        "default": [],
+        "reload": "hot",
+        "templates": {
+          "blogger": {
+            "name": "Blogger Group",
+            "display_item": "name",
+            "hide_hint_in_list": true,
+            "items": {
+              "id": {
+                "type": "string",
+                "description": "Group ID",
+                "default": "",
+                "invisible": true
+              },
+              "name": {
+                "type": "string",
+                "description": "Group Name",
+                "required": true
+              },
+              "enabled": {
+                "type": "bool",
+                "description": "Enabled",
+                "default": true
+              },
+              "watch_users": {
+                "type": "list",
+                "description": "Blogger Usernames",
+                "default": [],
+                "hint": "One handle per line without @, e.g. nasa."
+              },
+              "push_targets": {
+                "type": "list",
+                "description": "Push Target Chats",
+                "default": [],
+                "hint": "Select existing chats (groups, private chats, or channels) to receive tweets.",
+                "options_from": {"source": "core.chats"}
+              },
+              "check_interval_minutes": {
+                "type": "int",
+                "description": "Check Interval (minutes)",
+                "default": 30,
+                "hint": "0 disables interval checks; daily times still apply.",
+                "slider": {"min": 0, "max": 1440, "step": 1}
+              },
+              "daily_check_times": {
+                "type": "list",
+                "description": "Daily Check Times (HH:MM)",
+                "default": [],
+                "hint": "Asia/Shanghai wall-clock times such as 08:00."
+              },
+              "filter_reposts": {
+                "type": "bool",
+                "description": "Filter Pure Reposts",
+                "default": true
+              },
+              "media_mode": {
+                "type": "string",
+                "description": "Content Style",
+                "default": "full",
+                "options": ["full", "media_author", "media_only"],
+                "labels": ["Full tweet", "Media only (keep author)", "Media only (no text)"]
+              },
+              "translate_enabled": {
+                "type": "bool",
+                "description": "Enable Translation",
+                "default": false
+              }
+            }
+          },
+          "list": {
+            "name": "List Group",
+            "display_item": "name",
+            "hide_hint_in_list": true,
+            "items": {
+              "id": {
+                "type": "string",
+                "description": "Group ID",
+                "default": "",
+                "invisible": true
+              },
+              "name": {
+                "type": "string",
+                "description": "Group Name",
+                "required": true
+              },
+              "enabled": {
+                "type": "bool",
+                "description": "Enabled",
+                "default": true
+              },
+              "watch_lists": {
+                "type": "list",
+                "description": "Twitter List IDs",
+                "default": [],
+                "hint": "Numeric public list IDs (always fetched via self-hosted Nitter/Shitter)."
+              },
+              "push_targets": {
+                "type": "list",
+                "description": "Push Target Chats",
+                "default": [],
+                "hint": "Select existing chats (groups, private chats, or channels) to receive tweets.",
+                "options_from": {"source": "core.chats"}
+              },
+              "check_interval_minutes": {
+                "type": "int",
+                "description": "Check Interval (minutes)",
+                "default": 30,
+                "hint": "0 disables interval checks; daily times still apply.",
+                "slider": {"min": 0, "max": 1440, "step": 1}
+              },
+              "daily_check_times": {
+                "type": "list",
+                "description": "Daily Check Times (HH:MM)",
+                "default": [],
+                "hint": "Asia/Shanghai wall-clock times such as 08:00."
+              },
+              "filter_reposts": {
+                "type": "bool",
+                "description": "Filter Pure Reposts",
+                "default": true
+              },
+              "media_mode": {
+                "type": "string",
+                "description": "Content Style",
+                "default": "full",
+                "options": ["full", "media_author", "media_only"],
+                "labels": ["Full tweet", "Media only (keep author)", "Media only (no text)"]
+              },
+              "translate_enabled": {
+                "type": "bool",
+                "description": "Enable Translation",
+                "default": false
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

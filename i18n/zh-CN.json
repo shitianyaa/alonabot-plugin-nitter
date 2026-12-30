@@ -1,0 +1,123 @@
+{
+  "metadata": {
+    "name": "推文订阅",
+    "description": "通过 FxTwitter、VxTwitter 或自建 Nitter/Shitter 查询公开推文，支持推文链接自动解析、图片视频、AI 翻译与博主/List 定时推送。"
+  },
+  "config": {
+    "fetch": {
+      "description": "抓取与代理",
+      "hint": "推文数据源、自建 Nitter/Shitter 地址与出站代理。",
+      "items": {
+        "backend": {
+          "description": "博主抓取后端",
+          "hint": "mix 优先 FxTwitter 并在失败时回退自建 Nitter/Shitter；List 分组固定走自建实例。仅 Nitter 时缺少敏感标记。",
+          "labels": ["混合模式（FxTwitter 优先，失败回退自建实例）", "仅自建 Nitter / Shitter", "仅 FxTwitter"]
+        },
+        "instances": {
+          "description": "自建 Nitter / Shitter 地址",
+          "hint": "每行填一个可信自建实例基础地址；如带密钥路径请一并保留（如 http://nitter:8080/my-key）。"
+        },
+        "http_proxy_enabled": {"description": "启用出站 HTTP 代理"},
+        "http_proxy_scope": {
+          "description": "代理生效范围",
+          "labels": ["全部抓取与媒体下载", "仅公开 API 与媒体（Fx/Vx/xdown）", "仅自建 Nitter / Shitter"]
+        },
+        "http_proxy_url": {
+          "description": "代理地址",
+          "hint": "例如 http://127.0.0.1:7890。"
+        }
+      }
+    },
+    "query": {
+      "description": "手动查询",
+      "hint": "/推文、/推图 默认参数，以及手动查询与推文链接自动解析的敏感过滤。",
+      "items": {
+        "default_limit": {"description": "默认查询条数"},
+        "filter_reposts": {"description": "过滤纯转推"},
+        "filter_sensitive": {"description": "过滤敏感推文（手动查询与推文链接自动解析）"}
+      }
+    },
+    "preview": {
+      "description": "推文链接自动解析",
+      "hint": "自动解析聊天中出现的 X/Twitter 推文链接。",
+      "items": {
+        "enabled": {"description": "开启推文链接自动解析"},
+        "group_mode": {
+          "description": "群聊解析范围",
+          "labels": ["不限制", "黑名单", "白名单"]
+        },
+        "groups": {
+          "description": "群聊名单",
+          "hint": "直接从现有群聊中选择。"
+        }
+      }
+    },
+    "content": {
+      "description": "媒体与翻译",
+      "hint": "图片视频开关与 AI 翻译模型设置。",
+      "items": {
+        "send_images": {"description": "发送图片"},
+        "send_videos": {"description": "发送视频 / GIF"},
+        "translate_enabled": {"description": "手动查询与推文链接自动解析启用翻译"},
+        "translate_model": {
+          "description": "翻译模型",
+          "hint": "留空则使用 Agent 默认模型。"
+        }
+      }
+    },
+    "push": {
+      "description": "定时订阅分组",
+      "hint": "配置博主分组与公开 List 分组（分组 ID 由插件自动分配，改名不丢进度）。",
+      "items": {
+        "tweet_groups": {
+          "description": "订阅分组",
+          "templates": {
+            "blogger": {
+              "name": "博主分组",
+              "items": {
+                "name": {"description": "分组名称"},
+                "enabled": {"description": "启用分组"},
+                "watch_users": {"description": "博主用户名列表"},
+                "push_targets": {
+                  "description": "推送目标会话",
+                  "hint": "直接从现有群聊、私聊或频道中选择。"
+                },
+                "check_interval_minutes": {"description": "检查间隔（分钟，0 关闭间隔）"},
+                "daily_check_times": {"description": "每日定点检查时间（HH:MM）"},
+                "filter_reposts": {"description": "过滤纯转推"},
+                "media_mode": {
+                  "description": "推送内容形式",
+                  "labels": ["完整推文", "仅媒体（保留作者）", "仅媒体（不含文字）"]
+                },
+                "translate_enabled": {"description": "启用翻译"}
+              }
+            },
+            "list": {
+              "name": "List 分组",
+              "items": {
+                "name": {"description": "分组名称"},
+                "enabled": {"description": "启用分组"},
+                "watch_lists": {"description": "Twitter List 数字 ID 列表"},
+                "push_targets": {
+                  "description": "推送目标会话",
+                  "hint": "直接从现有群聊、私聊或频道中选择。"
+                },
+                "check_interval_minutes": {"description": "检查间隔（分钟，0 关闭间隔）"},
+                "daily_check_times": {"description": "每日定点检查时间（HH:MM）"},
+                "filter_reposts": {"description": "过滤纯转推"},
+                "media_mode": {
+                  "description": "推送内容形式",
+                  "labels": ["完整推文", "仅媒体（保留作者）", "仅媒体（不含文字）"]
+                },
+                "translate_enabled": {"description": "启用翻译"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "messages": {
+    "help.title": "推文订阅指令帮助"
+  }
+}

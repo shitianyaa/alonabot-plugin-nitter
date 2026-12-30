@@ -1,0 +1,14 @@
+# 本地运行数据和构建产物
+/data/
+/bin/
+/build/
+/release-assets/
+
+# 本地安装的工具与敏感配置
+/.tools/
+.env
+.env.*
+
+# 仅本机使用的文件
+*_local_test.go
+.DS_Store

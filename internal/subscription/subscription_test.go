@@ -1,0 +1,388 @@
+package subscription
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AlonaBot/AlonaBot/sdk/message"
+	"github.com/AlonaBot/AlonaBot/sdk/send"
+	"github.com/AlonaBot/AlonaBot/sdk/sqlitedb"
+
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/config"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/store"
+)
+
+type fakeRuntime struct {
+	snap       config.Snapshot
+	router     *source.Router
+	downloader *media.Downloader
+	tempDir    string
+}
+
+func (f *fakeRuntime) Snapshot() config.Snapshot     { return f.snap }
+func (f *fakeRuntime) Router() *source.Router        { return f.router }
+func (f *fakeRuntime) Downloader() *media.Downloader { return f.downloader }
+func (f *fakeRuntime) TempDir() string               { return f.tempDir }
+func (f *fakeRuntime) SanitizeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+type recordTransport struct {
+	mu    sync.Mutex
+	sends map[string][]string // targetSID -> rendered texts
+}
+
+func newRecordTransport() *recordTransport {
+	return &recordTransport{sends: make(map[string][]string)}
+}
+
+func (r *recordTransport) Send(_ context.Context, sid string, content message.Content, _ ...send.Options) (*message.SendResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	text := ""
+	switch v := content.(type) {
+	case message.TextSegment:
+		text = v.Text
+	case message.Chain:
+		text = v.Text()
+	default:
+		text = fmt.Sprint(v)
+	}
+	r.sends[sid] = append(r.sends[sid], text)
+	return &message.SendResult{Status: message.SendAccepted}, nil
+}
+
+func (r *recordTransport) MessageFormats(_ context.Context, _ string) (*message.OutboundDescription, error) {
+	return &message.OutboundDescription{
+		Formats: []message.Format{
+			{Name: "text", Status: message.SupportSupported},
+			{Name: "image", Status: message.SupportSupported},
+		},
+	}, nil
+}
+
+func (r *recordTransport) Upload(_ context.Context, path, _ string) (*message.MediaRef, error) {
+	return &message.MediaRef{Token: filepath.Base(path)}, nil
+}
+
+func (r *recordTransport) count(sid string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.sends[sid])
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func openTestStore(t *testing.T) (store.DB, *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "runtime.sqlite")
+	raw, err := sqlitedb.OpenFile(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	for _, mig := range store.Migrations() {
+		tx, err := raw.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin migration tx: %v", err)
+		}
+		if err := mig.Up(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("run migration %d: %v", mig.ID, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit migration %d: %v", mig.ID, err)
+		}
+	}
+	return store.DB{Override: raw}, raw
+}
+
+func buildRSS(items []struct {
+	creator, id, title, imgURL string
+}) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Feed</title>`)
+	for _, it := range items {
+		desc := it.title
+		if it.imgURL != "" {
+			desc += fmt.Sprintf(`<img src="%s" />`, it.imgURL)
+		}
+		fmt.Fprintf(&b, `<item><title><![CDATA[%s]]></title><dc:creator>@%s</dc:creator><description><![CDATA[%s]]></description><pubDate>Mon, 29 Dec 2026 12:00:00 GMT</pubDate><guid>https://nitter.local/%s/status/%s</guid><link>https://nitter.local/%s/status/%s</link></item>`,
+			it.title, it.creator, desc, it.creator, it.id, it.creator, it.id)
+	}
+	b.WriteString(`</channel></rss>`)
+	return b.String()
+}
+
+func TestSubscriptionPipelineInvariants(t *testing.T) {
+	ctx := context.Background()
+	st, rawDB := openTestStore(t)
+
+	var (
+		mu      sync.Mutex
+		rssByEP = map[string]string{}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/pic/media/fail") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		body, ok := rssByEP[r.URL.Path]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	clients, err := network.NewClients(5*time.Second, 5*time.Second, false, "all", "")
+	if err != nil {
+		t.Fatalf("new clients: %v", err)
+	}
+	defer clients.CloseIdleConnections()
+
+	san := network.NewSanitizer([]string{srv.URL}, "")
+	// 屏蔽外网 pbs.twimg.com 回退，保证离线单测快速确定失败。
+	offlineMedia := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(req.URL.String(), srv.URL) {
+				return http.DefaultTransport.RoundTrip(req)
+			}
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Body:       http.NoBody,
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}),
+	}
+	rt := &fakeRuntime{
+		snap: config.Snapshot{
+			Fetch: config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}, HTMLMaxPages: 1},
+			Media: config.MediaConfig{SendImages: true, SendVideos: false, Quality: "high", MaxSizeBytes: 5 << 20},
+		},
+		router:     source.NewRouter("nitter", []string{srv.URL}, clients, san),
+		downloader: &media.Downloader{MediaHTTP: offlineMedia, NitterHTTP: clients.Nitter},
+		tempDir:    t.TempDir(),
+	}
+
+	tr := newRecordTransport()
+	svc := NewService(nil, rt, st, delivery.NewService(), nil)
+	svc.Transport = tr
+
+	group := model.Group{
+		ID:                "grp_main",
+		Name:              "主订阅",
+		Type:              model.GroupBlogger,
+		Enabled:           true,
+		WatchUsers:        []string{"alice", "bob"},
+		PushTargets:       []string{"onebot:inst:group:100", "telegram:inst:group:200"},
+		FilterReposts:     true,
+		MaxTweetsPerCheck: 2,
+		MediaMode:         model.MediaModeFull,
+		OmitStatusURL:     true,
+	}
+
+	// 1) 首轮检查建立基线，绝不推送历史。
+	mu.Lock()
+	rssByEP["/alice,bob/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"alice", "1001", "old alice post", ""},
+		{"bob", "1002", "old bob post", ""},
+	})
+	mu.Unlock()
+
+	rep1, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "baseline"})
+	if err != nil {
+		t.Fatalf("baseline check failed: %v", err)
+	}
+	if rep1.Initialized != 2 || rep1.Delivered != 0 {
+		t.Fatalf("expected 2 initialized and 0 delivered, got %+v", rep1)
+	}
+	if tr.count("onebot:inst:group:100") != 0 || tr.count("telegram:inst:group:200") != 0 {
+		t.Fatalf("baseline must not deliver any message")
+	}
+
+	// 2) 目标 A 拉黑 alice；新增 1 条 alice 新帖，应仅投递给目标 B，不影响目标 B。
+	if _, err := svc.BlacklistAdd(ctx, "onebot:inst:group:100", []string{"@Alice"}); err != nil {
+		t.Fatalf("blacklist add: %v", err)
+	}
+	mu.Lock()
+	rssByEP["/alice,bob/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"alice", "1010", "new alice post", ""},
+		{"alice", "1001", "old alice post", ""},
+		{"bob", "1002", "old bob post", ""},
+	})
+	mu.Unlock()
+
+	rep2, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "incremental"})
+	if err != nil {
+		t.Fatalf("incremental check failed: %v", err)
+	}
+	if rep2.NewTweets != 1 || rep2.Delivered != 1 {
+		t.Fatalf("expected 1 new tweet delivered to 1 target, got %+v", rep2)
+	}
+	if tr.count("onebot:inst:group:100") != 0 || tr.count("telegram:inst:group:200") != 1 {
+		t.Fatalf("blacklist isolation violated: targetA=%d targetB=%d",
+			tr.count("onebot:inst:group:100"), tr.count("telegram:inst:group:200"))
+	}
+
+	// 3) 再次检查同一批内容，不应重复投递。
+	rep3, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "repeat"})
+	if err != nil {
+		t.Fatalf("repeat check failed: %v", err)
+	}
+	if !rep3.NoUpdates || rep3.Delivered != 0 {
+		t.Fatalf("expected no updates on repeat check, got %+v", rep3)
+	}
+
+	// 4) MaxTweetsPerCheck 溢出：一次出现 3 条 bob 新帖，仅推送 2 条，第 3 条记 limit_skipped 且下轮不补发。
+	mu.Lock()
+	rssByEP["/alice,bob/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"bob", "2003", "bob newest 3", ""},
+		{"bob", "2002", "bob mid 2", ""},
+		{"bob", "2001", "bob older 1", ""},
+		{"bob", "1002", "old bob post", ""},
+		{"alice", "1010", "new alice post", ""},
+	})
+	mu.Unlock()
+
+	rep4, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "overflow"})
+	if err != nil {
+		t.Fatalf("overflow check failed: %v", err)
+	}
+	if rep4.NewTweets != 2 {
+		t.Fatalf("expected max_tweets_per_check=2 to cap at 2, got %+v", rep4)
+	}
+	var overflowState string
+	if err := rawDB.QueryRow(`SELECT state FROM schedule_tweets WHERE group_key = ? AND status_id = '2001'`, group.Key()).Scan(&overflowState); err != nil {
+		t.Fatalf("query overflow tweet state: %v", err)
+	}
+	if overflowState != "limit_skipped" {
+		t.Fatalf("expected overflow tweet 2001 state=limit_skipped, got %q", overflowState)
+	}
+	rep4Next, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "after-overflow"})
+	if err != nil {
+		t.Fatalf("after-overflow check failed: %v", err)
+	}
+	if !rep4Next.NoUpdates {
+		t.Fatalf("limit_skipped tweet must not be re-pushed on next check, got %+v", rep4Next)
+	}
+
+	// 5) 暂停并恢复后重建基线：停机期间的新帖只更新水位不补发。
+	rt.snap.Groups = []model.Group{group}
+	if _, err := svc.Pause(ctx, rt.snap, "主订阅"); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	paused, err := st.IsPaused(ctx, group.Key())
+	if err != nil || !paused {
+		t.Fatalf("expected group paused=true, got %v err=%v", paused, err)
+	}
+	if _, err := svc.Resume(ctx, rt.snap, "主订阅"); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	mu.Lock()
+	rssByEP["/alice,bob/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"bob", "3001", "posted while paused", ""},
+		{"bob", "2003", "bob newest 3", ""},
+		{"alice", "1010", "new alice post", ""},
+	})
+	mu.Unlock()
+	repResume, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "resume"})
+	if err != nil {
+		t.Fatalf("resume check failed: %v", err)
+	}
+	if repResume.Rebuilt != 2 || repResume.Delivered != 0 {
+		t.Fatalf("expected 2 rebuilt sources and 0 delivered after resume, got %+v", repResume)
+	}
+
+	// 6) 中断恢复：遗留 prepared 被清理，遗留 sending 转 unknown 且写审计历史，不再重复盲发。
+	if err := st.SetDeliveryState(ctx, group.Key(), "4001", "onebot:inst:group:100", "prepared", "", ""); err != nil {
+		t.Fatalf("seed prepared: %v", err)
+	}
+	if err := st.SetDeliveryState(ctx, group.Key(), "4002", "onebot:inst:group:100", "sending", "", ""); err != nil {
+		t.Fatalf("seed sending: %v", err)
+	}
+	if err := st.RecoverInterrupted(ctx); err != nil {
+		t.Fatalf("recover interrupted: %v", err)
+	}
+	term4001, _ := st.LoadTerminalTargets(ctx, group.Key(), "4001")
+	if len(term4001) != 0 {
+		t.Fatalf("expected prepared 4001 deleted, got %+v", term4001)
+	}
+	term4002, _ := st.LoadTerminalTargets(ctx, group.Key(), "4002")
+	if term4002["onebot:inst:group:100"] != model.DeliveryUnknown {
+		t.Fatalf("expected sending 4002 recovered to unknown, got %+v", term4002)
+	}
+
+	// 7) 仅媒体模式准备失败 3 次耗尽进入 prepare_exhausted，之后不再无限重试。
+	mediaGroup := model.Group{
+		ID:            "grp_media",
+		Name:          "纯图分组",
+		Type:          model.GroupBlogger,
+		Enabled:       true,
+		WatchUsers:    []string{"imguser"},
+		PushTargets:   []string{"telegram:inst:group:200"},
+		FilterReposts: true,
+		MediaMode:     model.MediaModeOnly,
+	}
+	mu.Lock()
+	rssByEP["/imguser/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"imguser", "5000", "baseline", ""},
+	})
+	mu.Unlock()
+	if _, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true}); err != nil {
+		t.Fatalf("media baseline: %v", err)
+	}
+	mu.Lock()
+	rssByEP["/imguser/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+		{"imguser", "5001", "broken image post", srv.URL + "/pic/media/fail1.jpg"},
+		{"imguser", "5000", "baseline", ""},
+	})
+	mu.Unlock()
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		if _, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true}); err != nil {
+			t.Fatalf("media attempt %d: %v", attempt, err)
+		}
+	}
+	var state5001 string
+	var attempts5001 int
+	if err := rawDB.QueryRow(`SELECT state, prepare_attempts FROM schedule_tweets WHERE group_key = ? AND status_id = '5001'`, mediaGroup.Key()).Scan(&state5001, &attempts5001); err != nil {
+		t.Fatalf("query prepare_exhausted: %v", err)
+	}
+	if state5001 != "prepare_exhausted" || attempts5001 != 3 {
+		t.Fatalf("expected prepare_exhausted after 3 attempts, got state=%q attempts=%d", state5001, attempts5001)
+	}
+	rep4th, err := svc.RunGroupCheck(ctx, rt.snap, mediaGroup, CheckOptions{Manual: true})
+	if err != nil {
+		t.Fatalf("media 4th check: %v", err)
+	}
+	if !rep4th.NoUpdates {
+		t.Fatalf("exhausted media tweet must not retry on 4th check, got %+v", rep4th)
+	}
+}

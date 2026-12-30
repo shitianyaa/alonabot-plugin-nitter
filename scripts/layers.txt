@@ -1,0 +1,27 @@
+# 每行格式为“包路径: 允许引用的内部包列表”，严格单向分层。
+
+# L0: 领域模型与网络基础（零 SDK 依赖）
+internal/model:
+internal/network:
+
+# L1: 配置与受管 SQLite 运行态存储
+internal/config: internal/model internal/network
+internal/store: internal/model
+
+# L2: 抓取源、媒体、翻译、渲染与三平台投递（彼此解耦）
+internal/source/fxtwitter: internal/model internal/network
+internal/source/vxtwitter: internal/model internal/network
+internal/source/nitter: internal/model internal/network
+internal/source: internal/model internal/network internal/source/fxtwitter internal/source/nitter internal/source/vxtwitter
+internal/media: internal/model internal/network
+internal/translate: internal/model
+internal/render: internal/model
+internal/delivery: internal/model internal/render
+
+# L3: 用例编排层（查询预览 vs 订阅调度）
+internal/query: internal/config internal/delivery internal/media internal/model internal/render internal/source internal/translate
+internal/subscription: internal/config internal/delivery internal/media internal/model internal/render internal/source internal/store internal/translate
+
+# L4: 聊天命令与被动预览薄入口（入口之间互不引用）
+internal/command: internal/config internal/model internal/query internal/render internal/subscription
+internal/preview: internal/config internal/model internal/query

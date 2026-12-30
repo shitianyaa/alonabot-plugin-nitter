@@ -1,0 +1,9 @@
+{
+  "metadata": {
+    "name": "Nitter Tweets",
+    "description": "Fetch public X/Twitter posts via FxTwitter, VxTwitter, or self-hosted Nitter/Shitter instances, with tweet link auto-parse, media, translation, and scheduled blogger/list subscriptions."
+  },
+  "messages": {
+    "help.title": "Nitter Tweets Command Guide"
+  }
+}

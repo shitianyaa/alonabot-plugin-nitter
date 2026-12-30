@@ -1,0 +1,173 @@
+package delivery
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/AlonaBot/AlonaBot/sdk/errcode"
+	"github.com/AlonaBot/AlonaBot/sdk/message"
+	"github.com/AlonaBot/AlonaBot/sdk/send"
+
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/render"
+)
+
+type fakeTransport struct {
+	desc    *message.OutboundDescription
+	sent    []message.Content
+	sendFn  func(idx int, c message.Content) (*message.SendResult, error)
+	uploads int
+}
+
+func (f *fakeTransport) Send(_ context.Context, _ string, content message.Content, _ ...send.Options) (*message.SendResult, error) {
+	idx := len(f.sent)
+	f.sent = append(f.sent, content)
+	if f.sendFn != nil {
+		return f.sendFn(idx, content)
+	}
+	return &message.SendResult{Status: message.SendAccepted}, nil
+}
+
+func (f *fakeTransport) MessageFormats(_ context.Context, _ string) (*message.OutboundDescription, error) {
+	return f.desc, nil
+}
+
+func (f *fakeTransport) Upload(_ context.Context, _ string, _ string) (*message.MediaRef, error) {
+	f.uploads++
+	return &message.MediaRef{Token: "tok"}, nil
+}
+
+func sampleItem(id, text string, files ...MediaFile) Item {
+	tw := model.Tweet{
+		ID:           id,
+		AuthorName:   "NASA",
+		AuthorHandle: "nasa",
+		Text:         text,
+		URL:          "https://x.com/nasa/status/" + id,
+	}
+	return Item{
+		Rendered: render.FormatTweet(tw, render.Options{MediaMode: model.MediaModeFull}),
+		Files:    files,
+	}
+}
+
+func TestOneBotForwardAndUnknownNoRetry(t *testing.T) {
+	tr := &fakeTransport{
+		desc: &message.OutboundDescription{
+			Formats: []message.Format{
+				{Name: "forward", Status: message.SupportSupported},
+				{Name: "image", Status: message.SupportSupported},
+				{Name: "video", Status: message.SupportSupported},
+			},
+		},
+		sendFn: func(_ int, _ message.Content) (*message.SendResult, error) {
+			return &message.SendResult{Status: message.SendUnknown}, errors.New("timeout")
+		},
+	}
+	svc := NewService()
+	outs := svc.Deliver(context.Background(), tr, "ob:group:1", []Item{
+		sampleItem("1", "first"),
+		sampleItem("2", "second"),
+	}, Options{
+		MergeThreshold:             2,
+		AllowForwardDirectFallback: true,
+		ForwardRejectPlainFallback: true,
+	})
+	// Unknown 绝不降级重发。
+	if len(tr.sent) != 1 {
+		t.Fatalf("expected 1 send attempt on Unknown, got %d", len(tr.sent))
+	}
+	if outs[0].Status != model.DeliveryUnknown || outs[1].Status != model.DeliveryUnknown {
+		t.Fatalf("expected Unknown outcomes, got %+v", outs)
+	}
+}
+
+func TestTelegramAlbumAndCaptionSplit(t *testing.T) {
+	tr := &fakeTransport{
+		desc: &message.OutboundDescription{
+			Formats: []message.Format{
+				{Name: "text", Status: message.SupportSupported, TextLimit: &message.TextLimit{Max: 4096}},
+				{Name: "markdown", Status: message.SupportSupported},
+				{Name: "image", Status: message.SupportSupported},
+			},
+			Combinations: []message.CombinationRule{
+				{Name: "telegram.album"},
+			},
+		},
+	}
+	longText := strings.Repeat("a", 1200)
+	svc := NewService()
+	outs := svc.Deliver(context.Background(), tr, "tg:group:-1001", []Item{
+		sampleItem("10", longText,
+			MediaFile{Kind: model.MediaImage, Path: "a.jpg", MIME: "image/jpeg"},
+			MediaFile{Kind: model.MediaImage, Path: "b.jpg", MIME: "image/jpeg"},
+		),
+	}, Options{})
+	if len(outs) != 1 || outs[0].Status != model.DeliveryAccepted {
+		t.Fatalf("expected accepted, got %+v", outs)
+	}
+	// 正文 > 1024 UTF-16，应先发 Markdown 正文，再发含 2 张图的相册链。
+	if len(tr.sent) != 2 {
+		t.Fatalf("expected 2 physical sends (markdown + album), got %d", len(tr.sent))
+	}
+	if _, ok := tr.sent[0].(message.MarkdownSegment); !ok {
+		t.Fatalf("expected first send to be MarkdownSegment, got %T", tr.sent[0])
+	}
+	chain, ok := tr.sent[1].(message.Chain)
+	if !ok || len(chain) != 2 {
+		t.Fatalf("expected second send to be 2-item album chain, got %T (len=%d)", tr.sent[1], len(chain))
+	}
+}
+
+func TestQQOfficialMarkdownFallbackAndMemory(t *testing.T) {
+	tr := &fakeTransport{
+		desc: &message.OutboundDescription{
+			Formats: []message.Format{
+				{Name: "text", Status: message.SupportSupported},
+				{Name: "markdown", Status: message.SupportSupported},
+				{Name: "image", Status: message.SupportSupported},
+			},
+		},
+		sendFn: func(_ int, c message.Content) (*message.SendResult, error) {
+			if _, ok := c.(message.MarkdownSegment); ok {
+				return &message.SendResult{Status: message.SendRejected}, errcode.PermissionDenied.New("markdown not enabled")
+			}
+			return &message.SendResult{Status: message.SendAccepted}, nil
+		},
+	}
+	svc := NewService()
+	outs := svc.Deliver(context.Background(), tr, "qq:group:open123", []Item{
+		sampleItem("21", "hello qq"),
+		sampleItem("22", "second qq"),
+	}, Options{})
+	if outs[0].Status != model.DeliveryAccepted || outs[1].Status != model.DeliveryAccepted {
+		t.Fatalf("expected both accepted after plain fallback, got %+v", outs)
+	}
+	// 第 1 条尝试 Markdown 被拒后自动退纯文本（2 次调用）；第 2 条已记住降级直接发纯文本（1 次调用），共 3 次。
+	if len(tr.sent) != 3 {
+		t.Fatalf("expected 3 total calls (md reject + plain + remembered plain), got %d", len(tr.sent))
+	}
+}
+
+func TestPreuploadItemsReusesMediaAcrossTargets(t *testing.T) {
+	tr := &fakeTransport{
+		desc: &message.OutboundDescription{
+			Formats: []message.Format{
+				{Name: "text", Status: message.SupportSupported},
+				{Name: "image", Status: message.SupportSupported},
+			},
+		},
+	}
+	items := PreuploadItems(context.Background(), tr, []Item{
+		sampleItem("31", "multi target photo", MediaFile{Kind: model.MediaImage, Path: "a.jpg", MIME: "image/jpeg"}),
+	})
+	svc := NewService()
+	svc.Deliver(context.Background(), tr, "tg:group:1", items, Options{})
+	svc.Deliver(context.Background(), tr, "ob:group:2", items, Options{})
+	svc.Deliver(context.Background(), tr, "qq:group:3", items, Options{})
+	if tr.uploads != 1 {
+		t.Fatalf("expected 1 shared upload across 3 targets, got %d", tr.uploads)
+	}
+}
