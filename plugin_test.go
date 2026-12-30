@@ -89,7 +89,7 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 	})
 
 	mu.Lock()
-	nitterEP["/nasa/rss"] = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	nasaRSS := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>NASA</title>
 <item>
   <title><![CDATA[Hello Mars Rover Update]]></title>
@@ -108,6 +108,11 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
   <link>https://nitter.local/nasa/status/80001</link>
 </item>
 </channel></rss>`, nitterSrv.URL)
+	emptyRSS := `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>`
+	nitterEP["/nasa/rss"] = nasaRSS
+	nitterEP["/nasa/media/rss"] = nasaRSS
+	nitterEP["/spacex/rss"] = emptyRSS
+	nitterEP["/esa/rss"] = emptyRSS
 	mu.Unlock()
 
 	groupChat := plugintest.Group("g1")
