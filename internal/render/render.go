@@ -3,7 +3,9 @@ package render
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 )
@@ -23,6 +25,25 @@ type RenderedTweet struct {
 	MarkdownText string
 	LinkOnlyText string
 	SuppressText bool // 仅媒体（不含文字）模式下为 true
+}
+
+var beijing = time.FixedZone("UTC+8", 8*60*60)
+
+// 来源没有可解析的时间时，才从现代 X Snowflake ID 提取毫秒时间。
+func publishedText(t model.Tweet) string {
+	published := t.PublishedAt
+	if published.IsZero() {
+		id, err := strconv.ParseUint(t.ID, 10, 63)
+		if err != nil || len(t.ID) < 15 || t.ID[0] == '0' {
+			return ""
+		}
+		const twitterEpochMS = 1288834974657
+		published = time.UnixMilli(int64(id>>22) + twitterEpochMS)
+		if published.After(time.Now().Add(time.Minute)) {
+			return ""
+		}
+	}
+	return published.In(beijing).Format("2006-01-02 15:04") + "（北京时间）"
 }
 
 // FormatTweet 按选项生成单条推文的纯文本和 Markdown 排版。
@@ -69,9 +90,9 @@ func FormatTweet(t model.Tweet, opts Options) RenderedTweet {
 		headerPlain = fmt.Sprintf("🔁 @%s 转推了 %s", t.RepostedBy, authorDisplay)
 		headerMD = fmt.Sprintf("🔁 `@%s` 转推了 **%s**", t.RepostedBy, escapeMD(authorDisplay))
 	}
-	if t.PublishedText != "" {
-		headerPlain += " · " + t.PublishedText
-		headerMD += " · " + t.PublishedText
+	if stamp := publishedText(t); stamp != "" {
+		headerPlain += " · " + stamp
+		headerMD += " · " + stamp
 	}
 	plainParts = append(plainParts, headerPlain)
 	mdParts = append(mdParts, headerMD)

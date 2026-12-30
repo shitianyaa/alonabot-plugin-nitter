@@ -3,10 +3,12 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -100,7 +102,7 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 	router.Vx.BaseURL = srv.URL + "/vx"
 
 	cfg := config.Snapshot{
-		Fetch:       config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}, HTMLMaxPages: 1},
+		Fetch:       config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}},
 		Query:       config.QueryConfig{DefaultLimit: 5, Cooldown: 30 * time.Second, FilterReposts: true, FilterSensitive: true},
 		Preview:     config.PreviewConfig{Enabled: true, PreferredSource: "FxTwitter", GroupMode: "blacklist", Groups: []string{"blocked_chat"}},
 		Media:       config.MediaConfig{SendImages: false, SendVideos: false, Quality: "high", MaxSizeBytes: 5 << 20},
@@ -110,6 +112,7 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 
 	rt := runenv.View{
 		Snapshot:   cfg,
+		Sanitizer:  san,
 		Router:     router,
 		Downloader: &media.Downloader{MediaHTTP: clients.Media, NitterHTTP: clients.Nitter, AllowPrivate: true},
 		TempDir:    t.TempDir(),
@@ -200,5 +203,48 @@ func TestManualQueryCooldownAndLinkPreview(t *testing.T) {
 	_ = svc.PreviewLinks(context.Background(), target, "test:group:blocked_chat", message.ChatGroup, "blocked_chat", links, rt)
 	if len(sent) != 0 {
 		t.Fatalf("expected blacklisted group skipped, got %+v", sent)
+	}
+
+	// 平台没有明确回执时，手动检查不能报成功，链接自动解析应记录未送达原因。
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	uncertain := target
+	uncertain.SendFn = func(message.Content, ...send.Options) (*message.SendResult, error) {
+		return &message.SendResult{Status: message.SendUnknown}, fmt.Errorf("timeout %s", srv.URL)
+	}
+	const sid = "test:group:unconfirmed"
+	reply, err = svc.FetchAndDeliver(context.Background(), uncertain, QueryRequest{SessionID: sid, Username: "nasa", BypassCooldown: true, Limit: 1, Config: rt})
+	if err != nil || !strings.Contains(reply, "未确认") {
+		t.Fatalf("unknown manual receipt: %q %v", reply, err)
+	}
+	if err := svc.PreviewLinks(context.Background(), uncertain, sid, message.ChatGroup, "unconfirmed", links, rt); err != nil {
+		t.Fatal(err)
+	}
+	manual, preview := false, false
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte{10}) {
+		var rec struct {
+			Msg, Level, Status string
+			Delivered, Unknown int
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(rec.Msg, sid) || strings.Contains(rec.Msg, srv.URL) {
+			t.Fatal("summary includes private endpoint or target")
+		}
+		if rec.Level != "WARN" {
+			continue
+		}
+		if rec.Unknown == 1 && rec.Delivered == 0 && strings.Contains(rec.Msg, "@nasa") {
+			manual = true
+		}
+		if rec.Status == "unknown" && strings.Contains(rec.Msg, "90001") && strings.Contains(rec.Msg, "超时") {
+			preview = true
+		}
+	}
+	if !manual || !preview {
+		t.Fatalf("missing unknown receipt logs: %s", logs.String())
 	}
 }

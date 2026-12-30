@@ -103,7 +103,7 @@ func parseStatus(data map[string]any, link model.StatusLink) (model.Tweet, error
 		return model.Tweet{}, errors.New("vxtwitter: 响应缺少有效内容")
 	}
 	sensitive, _ := data["possibly_sensitive"].(bool)
-	publishedAt, publishedText := parseTime(data)
+	publishedAt := parseTime(data)
 
 	return model.Tweet{
 		ID:             id,
@@ -113,7 +113,6 @@ func parseStatus(data map[string]any, link model.StatusLink) (model.Tweet, error
 		Text:           text,
 		URL:            tweetURL,
 		PublishedAt:    publishedAt,
-		PublishedText:  publishedText,
 		Sensitive:      sensitive,
 		HasAuthorMedia: len(mediaItems) > 0,
 		Media:          mediaItems,
@@ -207,20 +206,20 @@ func parseQuote(data map[string]any) *model.Quote {
 	}
 }
 
-func parseTime(data map[string]any) (time.Time, string) {
+func parseTime(data map[string]any) time.Time {
 	if epoch, ok := data["date_epoch"].(float64); ok && epoch > 0 {
 		utc := time.Unix(int64(epoch), 0).UTC()
-		return utc, utc.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
+		return utc
 	}
 	if raw := strings.TrimSpace(strVal(data["date"])); raw != "" {
 		for _, layout := range []string{time.RubyDate, time.RFC1123Z, time.RFC1123, time.RFC3339} {
 			if t, err := time.Parse(layout, raw); err == nil {
 				utc := t.UTC()
-				return utc, utc.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
+				return utc
 			}
 		}
 	}
-	return time.Time{}, ""
+	return time.Time{}
 }
 
 func strVal(v any) string {

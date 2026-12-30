@@ -135,7 +135,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		if len(fields) >= 2 {
 			groupName = strings.Join(fields[1:], " ")
 		}
-		msg, err := subSvc.ImportBloggers(subSvc.Runtime().Snapshot, []string{usersSpec}, groupName)
+		msg, err := subSvc.ImportBloggers(c, subSvc.Runtime().Snapshot, []string{usersSpec}, groupName)
 		if err != nil {
 			return c.Reply("导入失败：" + err.Error())
 		}

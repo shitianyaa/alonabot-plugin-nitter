@@ -16,14 +16,11 @@ import (
 
 // 内置默认参数（不在 WebUI 暴露，保持配置面板简洁）。
 const (
-	defaultRequestTimeout         = 15 * time.Second
-	defaultHTMLMaxPages           = 2
 	defaultQueryCooldown          = 15 * time.Second
 	defaultPreviewPreferredSource = "FxTwitter"
 	defaultMediaQuality           = "high"
 	defaultMaxVideoDurationSec    = 8 * 60.0
 	defaultMaxMediaPerTweet       = 0
-	defaultMediaTimeout           = 25 * time.Second
 	defaultMaxMediaSizeBytes      = int64(25 << 20)
 	defaultTranslationBatchSize   = 20
 	defaultMergeTweetThreshold    = 2
@@ -36,7 +33,6 @@ type FetchConfig struct {
 	Backend          string
 	Instances        []string
 	RequestTimeout   time.Duration
-	HTMLMaxPages     int
 	HTTPProxyEnabled bool
 	HTTPProxyScope   network.ProxyScope
 	HTTPProxyURL     string
@@ -81,10 +77,11 @@ type TranslationConfig struct {
 
 // DeliveryConfig 描述合并转发与发送节奏控制。
 type DeliveryConfig struct {
-	MergeTweetThreshold int
-	SendTargetInterval  time.Duration
-	SendUserInterval    time.Duration
-	ManualSendInterval  time.Duration
+	MergeTweetThreshold   int
+	SendTargetInterval    time.Duration
+	SendUserInterval      time.Duration
+	ManualSendInterval    time.Duration
+	ScheduledSendInterval time.Duration
 }
 
 // Snapshot 是不可变的完整配置视图，适合通过 atomic.Pointer 并发共享。
@@ -129,8 +126,7 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 		Fetch: FetchConfig{
 			Backend:          normalizeBackend(fetchObj.String("backend")),
 			Instances:        instances,
-			RequestTimeout:   defaultRequestTimeout,
-			HTMLMaxPages:     defaultHTMLMaxPages,
+			RequestTimeout:   network.DefaultRequestTimeout,
 			HTTPProxyEnabled: proxyEnabled,
 			HTTPProxyScope:   proxyScope,
 			HTTPProxyURL:     proxyURL,
@@ -153,7 +149,7 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 			Quality:                defaultMediaQuality,
 			MaxVideoDurationSecond: defaultMaxVideoDurationSec,
 			MaxMediaPerTweet:       defaultMaxMediaPerTweet,
-			Timeout:                defaultMediaTimeout,
+			Timeout:                network.DefaultMediaTimeout,
 			MaxSizeBytes:           defaultMaxMediaSizeBytes,
 		},
 		Translation: TranslationConfig{
@@ -165,10 +161,11 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 			ShowOriginal: true,
 		},
 		Delivery: DeliveryConfig{
-			MergeTweetThreshold: defaultMergeTweetThreshold,
-			SendTargetInterval:  defaultSendTargetInterval,
-			SendUserInterval:    defaultSendUserInterval,
-			ManualSendInterval:  0,
+			MergeTweetThreshold:   defaultMergeTweetThreshold,
+			SendTargetInterval:    defaultSendTargetInterval,
+			SendUserInterval:      defaultSendUserInterval,
+			ManualSendInterval:    500 * time.Millisecond,
+			ScheduledSendInterval: time.Second,
 		},
 		Groups: groups,
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
@@ -70,6 +71,9 @@ func TestShitterBase64MediaAndSecretPrefixRSS(t *testing.T) {
 	if res.Status != model.FetchSuccess || len(res.Tweets) != 2 {
 		t.Fatalf("unexpected rss result: status=%s len=%d err=%v", res.Status, len(res.Tweets), res.Err)
 	}
+	if got := res.Tweets[0].PublishedAt.UTC().Format("2006-01-02 15:04"); got != "2026-12-29 10:00" {
+		t.Fatalf("RSS time %s", got)
+	}
 	if !res.Tweets[0].HasMedia() || len(res.Tweets[0].Media) != 1 {
 		t.Fatalf("expected first tweet to have 1 author media (excluding quote), got %+v", res.Tweets[0].Media)
 	}
@@ -95,6 +99,18 @@ func TestListRSSFallbackToHTMLAndFxRepostGuard(t *testing.T) {
 
 	nitterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/i/lists/67890/rss":
+			page := r.URL.Query().Get("cursor")
+			if page == "" {
+				page = "1"
+			}
+			if page > "5" {
+				t.Errorf("read past fifth page %s", page)
+			}
+			if page != "5" {
+				w.Header().Set("Min-Id", string(page[0]+1))
+			}
+			fmt.Fprintf(w, `<rss><channel><item><title>post</title><link>https://x.com/nasa/status/90%s</link></item></channel></rss>`, page)
 		case "/i/lists/12345/rss":
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case "/i/lists/12345":
@@ -138,6 +154,10 @@ func TestListRSSFallbackToHTMLAndFxRepostGuard(t *testing.T) {
 	if listRes.Status != model.FetchSuccess || len(listRes.Tweets) != 1 || listRes.Tweets[0].ID != "9001" {
 		t.Fatalf("unexpected list fallback result: %+v", listRes)
 	}
+	paged := router.FetchList(t.Context(), "67890", FetchOptions{MaxPages: ListPages, StopAtIDs: map[string]struct{}{"905": {}}})
+	if !paged.Complete || len(paged.Tweets) != 4 || len(seenFxPaths) != 1 {
+		t.Fatalf("mirror List pagination: %+v", paged)
+	}
 	media := listRes.Tweets[0].Media
 	if len(media) != 1 || !media[0].FromInstance || media[0].URL != nitterSrv.URL+"/pic/media%2FListPic.jpg" || media[0].FallbackURL != "https://pbs.twimg.com/media/ListPic.jpg" {
 		t.Fatalf("unexpected list image routes: %+v", media)
@@ -168,5 +188,49 @@ func TestResolveStatusFallbackFxToVx(t *testing.T) {
 	}
 	if prov != "VxTwitter" || tw.Text != "from vx" {
 		t.Fatalf("unexpected resolved tweet: prov=%s tweet=%+v", prov, tw)
+	}
+}
+
+// 第二页的临时错误不应重拉第一页，混合模式在 Fx 最终失败后才使用镜像。
+func TestTimelinePageRetryAndMirrorFallback(t *testing.T) {
+	var first, second, mirror atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2/profile/test/statuses":
+			switch r.URL.Query().Get("cursor") {
+			case "":
+				first.Add(1)
+				fmt.Fprint(w, `{"results":[{"id":"3","text":"first"}],"cursor":{"bottom":"next"}}`)
+			case "next":
+				switch second.Add(1) {
+				case 1:
+					w.WriteHeader(404)
+				case 2:
+					fmt.Fprint(w, `{"code":500}`)
+				default:
+					fmt.Fprint(w, `{"results":[{"id":"2","text":"second"}]}`)
+				}
+			default:
+				t.Errorf("bad cursor")
+			}
+		case "/2/profile/other/statuses":
+			w.WriteHeader(403)
+		case "/other/rss":
+			mirror.Add(1)
+			fmt.Fprint(w, `<rss><channel><item><title>fallback</title><link>https://x.com/other/status/42</link></item></channel></rss>`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer srv.Close()
+	router := &Router{Backend: "mix", Fx: &fxtwitter.Client{HTTP: srv.Client(), BaseURL: srv.URL}, Nitter: nitter.NewClient([]string{srv.URL}, srv.Client(), network.NewSanitizer([]string{srv.URL}, ""))}
+	res := router.FetchBlogger(t.Context(), "test", FetchOptions{Count: 2, MaxPages: 2})
+	if !res.Complete || len(res.Tweets) != 2 || res.Tweets[1].ID != "2" || first.Load() != 1 || second.Load() != 3 || mirror.Load() != 0 || len(res.Attempts) != 4 {
+		t.Fatalf("page retry %+v", res)
+	}
+	other := router.FetchBlogger(t.Context(), "other", FetchOptions{Count: 1})
+	if !other.Complete || len(other.Tweets) != 1 || mirror.Load() != 1 || len(other.Attempts) != 3 {
+		t.Fatalf("fallback %+v", other)
 	}
 }

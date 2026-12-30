@@ -21,8 +21,8 @@ const (
 	maxResponseBytes = 5 << 20
 )
 
-// ErrNotFound 表示 FxTwitter 返回 404（用户或推文不存在）。
-var ErrNotFound = errors.New("fxtwitter: not found")
+// ErrNotFound 表示 Fx 返回 404，也可能是临时故障。
+var ErrNotFound = errors.New("FxTwitter 返回 404，暂时无法确认账号或推文是否存在")
 
 // TimelineOptions 控制单次博主时间线扫描行为。
 type TimelineOptions struct {
@@ -67,6 +67,13 @@ func (c *Client) FetchTimeline(ctx context.Context, username string, opts Timeli
 		return res
 	}
 
+	ctx, release, err := beginFetch(ctx)
+	if err != nil {
+		res.Status = model.FetchFailed
+		res.Err = err
+		return res
+	}
+	defer release()
 	target := opts.Count
 	if target <= 0 {
 		target = 10
@@ -109,7 +116,7 @@ func (c *Client) FetchTimeline(ctx context.Context, username string, opts Timeli
 			q.Set("cursor", cursor)
 		}
 		endpoint := c.baseURL() + endpointPath + "?" + q.Encode()
-		payload, err := c.fetchJSON(ctx, endpoint)
+		payload, err := c.timelinePage(ctx, endpoint, user, page+1, &res.Attempts)
 		if err != nil {
 			res.Status = model.FetchFailed
 			res.Err = err
@@ -120,6 +127,7 @@ func (c *Client) FetchTimeline(ctx context.Context, username string, opts Timeli
 			exhausted = true
 			break
 		}
+		before := len(scannedIDs)
 		rawTotal += len(items)
 		for _, item := range items {
 			tw, ok := parseTweet(item, user)
@@ -156,7 +164,10 @@ func (c *Client) FetchTimeline(ctx context.Context, username string, opts Timeli
 			break
 		}
 		nextCursor := extractCursor(payload)
-		if nextCursor == "" || nextCursor == cursor {
+		if nextCursor != "" && (nextCursor == cursor || len(scannedIDs) == before) {
+			break
+		}
+		if nextCursor == "" {
 			exhausted = true
 			break
 		}
@@ -197,7 +208,15 @@ func (c *Client) ResolveStatus(ctx context.Context, link model.StatusLink) (mode
 		userSeg = "i"
 	}
 	endpoint := fmt.Sprintf("%s/%s/status/%s", c.baseURL(), url.PathEscape(userSeg), link.StatusID)
-	payload, err := c.fetchJSON(ctx, endpoint)
+	ctx, release, err := beginFetch(ctx)
+	if err != nil {
+		return model.Tweet{}, err
+	}
+	defer release()
+	if err := waitStart(ctx); err != nil {
+		return model.Tweet{}, err
+	}
+	payload, _, err := c.fetchJSON(ctx, endpoint)
 	if err != nil {
 		return model.Tweet{}, err
 	}
@@ -214,43 +233,35 @@ func (c *Client) ResolveStatus(ctx context.Context, link model.StatusLink) (mode
 	return tw, nil
 }
 
-func (c *Client) fetchJSON(ctx context.Context, endpoint string) (map[string]any, error) {
+func (c *Client) fetchJSON(ctx context.Context, endpoint string) (map[string]any, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", network.DefaultUserAgent)
 	req.Header.Set("Accept", "application/json,text/plain,*/*")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fxtwitter 请求失败: %w", err)
+		return nil, 0, fmt.Errorf("fxtwitter 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, ErrNotFound
-	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("fxtwitter HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode, apiError(resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	body, err := network.ReadBodyLimited(resp.Body, maxResponseBytes)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var data map[string]any
 	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("fxtwitter JSON 解析失败: %w", err)
+		return nil, 0, fmt.Errorf("fxtwitter JSON 解析失败: %w", err)
 	}
-	if code, ok := asInt(data["code"]); ok {
-		if code == 404 {
-			return nil, ErrNotFound
-		}
-		if code >= 400 {
-			return nil, fmt.Errorf("fxtwitter API 错误 %d", code)
-		}
+	if code, ok := asInt(data["code"]); ok && code >= 400 {
+		return nil, code, apiError(code, resp.Header.Get("Retry-After"))
 	}
-	return data, nil
+	return data, resp.StatusCode, nil
 }
 
 func extractResults(data map[string]any) []map[string]any {
@@ -322,7 +333,7 @@ func parseTweet(raw map[string]any, fallbackUser string) (model.Tweet, bool) {
 	repostedBy := extractAuthorHandle(twMap["reposted_by"])
 	isRepost := repostedBy != "" || truthy(twMap["retweeted_status"]) || truthy(twMap["is_retweet"]) || truthy(twMap["retweet"])
 	sensitive, _ := twMap["possibly_sensitive"].(bool)
-	publishedAt, publishedText := parsePublished(twMap)
+	publishedAt := parsePublished(twMap)
 
 	sourceUser := model.NormalizeUsername(fallbackUser)
 	if sourceUser == "" {
@@ -337,7 +348,6 @@ func parseTweet(raw map[string]any, fallbackUser string) (model.Tweet, bool) {
 		Text:           text,
 		URL:            statusURL,
 		PublishedAt:    publishedAt,
-		PublishedText:  publishedText,
 		IsRepost:       isRepost,
 		RepostedBy:     repostedBy,
 		Sensitive:      sensitive,
@@ -570,25 +580,20 @@ func extractAuthorHandle(v any) string {
 	}
 }
 
-func parsePublished(m map[string]any) (time.Time, string) {
+func parsePublished(m map[string]any) time.Time {
 	if raw := strings.TrimSpace(asString(m["created_at"])); raw != "" {
 		for _, layout := range []string{time.RubyDate, time.RFC1123Z, time.RFC1123, time.RFC3339} {
 			if t, err := time.Parse(layout, raw); err == nil {
 				utc := t.UTC()
-				return utc, formatChinaTime(utc)
+				return utc
 			}
 		}
 	}
 	if ts, ok := asFloat(m["created_timestamp"]); ok && ts > 0 {
 		utc := time.Unix(int64(ts), 0).UTC()
-		return utc, formatChinaTime(utc)
+		return utc
 	}
-	return time.Time{}, ""
-}
-
-func formatChinaTime(t time.Time) string {
-	loc := time.FixedZone("CST", 8*3600)
-	return t.In(loc).Format("2006-01-02 15:04")
+	return time.Time{}
 }
 
 func asString(v any) string {

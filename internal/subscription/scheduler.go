@@ -18,6 +18,7 @@ import (
 	"github.com/AlonaBot/AlonaBot/sdk/task"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
@@ -81,7 +82,7 @@ func (s *Service) RegisterTask(p *sdk.Plugin) {
 		}
 		_, err := s.RunGroupCheck(c, snap, group, CheckOptions{
 			Manual: false,
-			Reason: args.Reason,
+			Reason: args.Reason, ScheduledAt: payload.ScheduledAt,
 		})
 		return err
 	})
@@ -128,7 +129,7 @@ func (s *Service) SyncTasks(ctx context.Context) error {
 		}
 		enabledGroups++
 		if len(g.Sources()) == 0 || len(g.PushTargets) == 0 {
-			slog.WarnContext(ctx, "已启用的订阅分组缺少订阅源或推送目标，已跳过定时调度",
+			slog.WarnContext(ctx, fmt.Sprintf("%s有 %d 个来源、%d 个目标，无法启用定时检查", logtext.Group(g.DisplayName()), len(g.Sources()), len(g.PushTargets)),
 				"group", g.DisplayName(), "sources", len(g.Sources()), "targets", len(g.PushTargets))
 			continue
 		}
@@ -156,7 +157,7 @@ func (s *Service) SyncTasks(ctx context.Context) error {
 			scheduledForGroup++
 		}
 		if scheduledForGroup == 0 {
-			slog.WarnContext(ctx, "已启用的订阅分组未配置检查间隔或每日定点时间，仅支持手动 /推文检查",
+			slog.WarnContext(ctx, logtext.Group(g.DisplayName())+"未配置定时计划，仅支持手动检查",
 				"group", g.DisplayName())
 		}
 	}
@@ -166,12 +167,17 @@ func (s *Service) SyncTasks(ctx context.Context) error {
 		return err
 	}
 	var syncErrors []error
+	changed := make(map[string]bool)
+	added, updated, unchanged := 0, 0, 0
 	cancelled, scheduled, total := 0, 0, len(desired)
 	for _, inst := range existing {
 		if want, keep := desired[inst.Key]; keep {
 			if inst.Args == want.Args && inst.Cron == want.Cron && inst.Timezone == want.Timezone {
 				delete(desired, inst.Key)
 				scheduled++
+				unchanged++
+			} else {
+				changed[inst.Key] = true
 			}
 		} else {
 			if cancelErr := checkGroupTask.Cancel(ctx, inst.Key); cancelErr != nil {
@@ -186,9 +192,23 @@ func (s *Service) SyncTasks(ctx context.Context) error {
 			syncErrors = append(syncErrors, fmt.Errorf("注册任务 %s: %w", key, err))
 		} else {
 			scheduled++
+			if changed[key] {
+				updated++
+			} else {
+				added++
+			}
 		}
 	}
-	slog.InfoContext(ctx, "定时订阅任务同步完成",
+	summary := fmt.Sprintf("定时任务同步完成，启用 %d 个分组，生效 %d 个任务", enabledGroups, scheduled)
+	if added+updated+cancelled > 0 {
+		summary += fmt.Sprintf("（新增 %d，修改 %d，取消 %d）", added, updated, cancelled)
+	}
+	write := slog.InfoContext
+	if len(syncErrors) > 0 {
+		write = slog.WarnContext
+		summary += fmt.Sprintf("，%d 项同步失败", len(syncErrors))
+	}
+	write(ctx, summary, "added", added, "updated", updated, "unchanged", unchanged, "sync_failures", len(syncErrors),
 		"enabled_groups", enabledGroups, "scheduled_tasks", scheduled, "cancelled_tasks", cancelled,
 		"registration_failures", total-scheduled)
 	if scheduled > 0 {
@@ -209,9 +229,13 @@ func (s *Service) logSchedule(ctx context.Context, groups []model.Group) {
 		if !ok || !group.Enabled {
 			continue
 		}
+		label := logtext.Group(group.DisplayName()) + "每日定点检查"
+		if inst.Args.Minutes > 0 {
+			label = fmt.Sprintf("%s每 %d 分钟检查", logtext.Group(group.DisplayName()), inst.Args.Minutes)
+		}
 		log := slog.With("group", group.DisplayName(), "group_id", group.Key(), "reason", inst.Args.Reason, "key", inst.Key)
 		if inst.NextAt == nil {
-			log.InfoContext(ctx, "订阅任务已注册，Core 暂未提供下次触发时间")
+			log.InfoContext(ctx, label+"，Core 暂未提供下次时间")
 			continue
 		}
 		next := *inst.NextAt
@@ -219,7 +243,8 @@ func (s *Service) logSchedule(ctx context.Context, groups []model.Group) {
 			m := next.Unix() / 60
 			next = time.Unix(((m+n-1)/n)*n*60, 0)
 		}
-		log.InfoContext(ctx, "订阅任务下次触发时间", "next_at", next.In(time.FixedZone("CST", 8*60*60)).Format(time.RFC3339))
+		next = next.In(beijing)
+		log.InfoContext(ctx, label+"，下次 "+scheduleText(next), "next_at", next.Format(time.RFC3339), "interval_minutes", inst.Args.Minutes)
 	}
 }
 
@@ -246,4 +271,33 @@ func findGroupByKey(groups []model.Group, key string) (model.Group, bool) {
 		}
 	}
 	return model.Group{}, false
+}
+
+var beijing = time.FixedZone("UTC+8", 8*60*60)
+
+func scheduleText(t time.Time) string {
+	return t.In(beijing).Format("01-02 15:04") + "（北京时间）"
+}
+
+// nextCheck 根据本轮计划估算下次检查，不为日志额外查询 Core。
+func nextCheck(g model.Group, after time.Time) time.Time {
+	var next time.Time
+	if n := int64(g.CheckIntervalMinutes) * 60; n > 0 {
+		next = time.Unix((after.Unix()/n+1)*n, 0)
+	}
+	local := after.In(beijing)
+	for _, raw := range g.DailyCheckTimes {
+		h, m, _, ok := model.ParseDailyTime(raw)
+		if !ok {
+			continue
+		}
+		t := time.Date(local.Year(), local.Month(), local.Day(), h, m, 0, 0, beijing)
+		if !t.After(local) {
+			t = t.AddDate(0, 0, 1)
+		}
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	return next.In(beijing)
 }

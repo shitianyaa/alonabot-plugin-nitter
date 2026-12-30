@@ -93,11 +93,9 @@ func convertRSSItem(item rssItem, instanceBase, fallbackUser string) (model.Twee
 	}
 
 	var publishedAt time.Time
-	var publishedText string
 	for _, layout := range []string{time.RFC1123Z, time.RFC1123, time.RFC822Z, time.RFC822} {
 		if t, err := time.Parse(layout, strings.TrimSpace(item.PubDate)); err == nil {
 			publishedAt = t.UTC()
-			publishedText = publishedAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
 			break
 		}
 	}
@@ -110,7 +108,6 @@ func convertRSSItem(item rssItem, instanceBase, fallbackUser string) (model.Twee
 		Text:           text,
 		URL:            model.CanonicalStatusURL(authorHandle, status.StatusID),
 		PublishedAt:    publishedAt,
-		PublishedText:  publishedText,
 		IsRepost:       isRepost,
 		RepostedBy:     repostedBy,
 		HasAuthorMedia: hasAuthorMedia || len(mediaItems) > 0,

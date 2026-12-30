@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -70,7 +72,12 @@ func (d DB) RecoverInterrupted(ctx context.Context) error {
 	defer tx.Rollback()
 
 	now := time.Now().Unix()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM schedule_delivery WHERE state = 'prepared'`); err != nil {
+	removed, err := tx.ExecContext(ctx, "DELETE FROM schedule_delivery WHERE state = 'prepared'")
+	if err != nil {
+		return err
+	}
+	prepared, err := removed.RowsAffected()
+	if err != nil {
 		return err
 	}
 
@@ -89,6 +96,9 @@ func (d DB) RecoverInterrupted(ctx context.Context) error {
 		stale = append(stale, r)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
 	for _, r := range stale {
 		if _, err := tx.ExecContext(ctx,
@@ -104,7 +114,13 @@ func (d DB) RecoverInterrupted(ctx context.Context) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if prepared > 0 || len(stale) > 0 {
+		slog.InfoContext(ctx, fmt.Sprintf("中断投递恢复完成，%d 条未提交可重试，%d 条回执未知不重发", prepared, len(stale)), "prepared", prepared, "unknown", len(stale))
+	}
+	return nil
 }
 
 // GetWatermark 读取指定分组和来源的水位记录。

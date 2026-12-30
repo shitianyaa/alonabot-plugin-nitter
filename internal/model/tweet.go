@@ -57,7 +57,6 @@ type Tweet struct {
 	TranslatedText string      `json:"translated_text,omitempty"`  // 译文（未翻译为空）
 	URL            string      `json:"url,omitempty"`              // 规范 x.com 链接
 	PublishedAt    time.Time   `json:"published_at,omitempty"`     // 发布时间（UTC）
-	PublishedText  string      `json:"published_text,omitempty"`   // 展示用时间文本
 	IsRepost       bool        `json:"is_repost,omitempty"`        // 纯转推标记
 	RepostedBy     string      `json:"reposted_by,omitempty"`      // 转推者 handle
 	Sensitive      bool        `json:"sensitive,omitempty"`        // 明确敏感标记（仅 FxTwitter 等来源携带）

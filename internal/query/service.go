@@ -13,6 +13,7 @@ import (
 	"github.com/AlonaBot/AlonaBot/sdk/send"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/render"
@@ -101,16 +102,20 @@ func (s *Service) FetchAndDeliver(ctx context.Context, target ReplyTarget, req Q
 	}
 
 	router := req.Config.Router
+	pages := source.QueryPages
+	if req.MediaOnly || req.MediaFilter != "" {
+		pages = source.MediaQueryPages
+	}
 	scan := router.FetchBlogger(ctx, user, source.FetchOptions{
 		Count:         limit,
-		MaxPages:      max(req.Config.Fetch.HTMLMaxPages, 2),
+		MaxPages:      pages,
 		FilterReposts: req.Config.Query.FilterReposts,
 		SkipPlainText: req.MediaOnly || req.MediaFilter != "",
 		MediaFilter:   req.MediaFilter,
 	})
 	if scan.Status == model.FetchFailed {
 		errText := req.Config.SanitizeErr(scan.Err)
-		slog.WarnContext(ctx, "手动查询推文失败",
+		slog.WarnContext(ctx, "查询 @"+user+" 失败"+logtext.Cause(scan.Err),
 			"user", user, "media_only", req.MediaOnly, "attempts", scan.Attempts,
 			"elapsed_ms", time.Since(start).Milliseconds(), "error", errText)
 		return fmt.Sprintf("查询 @%s 失败：%s", user, errText), nil
@@ -118,7 +123,7 @@ func (s *Service) FetchAndDeliver(ctx context.Context, target ReplyTarget, req Q
 
 	tweets := filterSensitive(scan.Tweets, req.Config.Query.FilterSensitive)
 	if len(tweets) == 0 {
-		slog.InfoContext(ctx, "手动查询推文无符合条件结果",
+		slog.InfoContext(ctx, "查询 @"+user+" 未找到符合条件的推文",
 			"user", user, "media_only", req.MediaOnly, "scanned", len(scan.Tweets),
 			"attempts", scan.Attempts, "elapsed_ms", time.Since(start).Milliseconds())
 		if req.MediaOnly {
@@ -134,15 +139,7 @@ func (s *Service) FetchAndDeliver(ctx context.Context, target ReplyTarget, req Q
 		s.recordCooldown(req.SessionID, req.UserID)
 	}
 
-	delivered, mediaCount := s.deliverManualTweets(ctx, tr, tweets, req)
-	slog.InfoContext(ctx, "手动查询推文完成",
-		"user", user, "media_only", req.MediaOnly, "tweets", len(tweets),
-		"media", mediaCount, "delivered", delivered, "attempts", scan.Attempts,
-		"elapsed_ms", time.Since(start).Milliseconds())
-	if delivered > 0 {
-		return "", nil
-	}
-	return fmt.Sprintf("已获取 @%s 的 %d 条推文，但消息投递被平台拒绝。", user, len(tweets)), nil
+	return s.deliverManualTweets(ctx, tr, tweets, req, start, "查询 @"+user, "user", user, "attempts", scan.Attempts), nil
 }
 
 func (s *Service) fetchSingleStatusAndDeliver(ctx context.Context, tr delivery.Transport, link model.StatusLink, req QueryRequest, start time.Time) (string, error) {
@@ -155,12 +152,12 @@ func (s *Service) fetchSingleStatusAndDeliver(ctx context.Context, tr delivery.T
 	tw, provider, err := router.ResolveStatus(ctx, link, req.Config.Preview.PreferredSource)
 	if err != nil {
 		errText := req.Config.SanitizeErr(err)
-		slog.WarnContext(ctx, "手动解析单推链接失败",
+		slog.WarnContext(ctx, "手动解析推文 "+link.StatusID+" 失败"+logtext.Cause(err),
 			"status_id", link.StatusID, "elapsed_ms", time.Since(start).Milliseconds(), "error", errText)
 		return fmt.Sprintf("解析推文失败：%s", errText), nil
 	}
 	if req.Config.Query.FilterSensitive && tw.Sensitive {
-		slog.InfoContext(ctx, "手动解析单推链接因敏感标记被过滤", "status_id", tw.ID, "provider", provider)
+		slog.InfoContext(ctx, "手动解析推文 "+tw.ID+"，已过滤敏感内容", "status_id", tw.ID, "provider", provider)
 		return "该推文带有敏感标记，已按当前设置过滤。", nil
 	}
 	if req.MediaOnly {
@@ -175,17 +172,11 @@ func (s *Service) fetchSingleStatusAndDeliver(ctx context.Context, tr delivery.T
 		s.recordCooldown(req.SessionID, req.UserID)
 	}
 
-	delivered, mediaCount := s.deliverManualTweets(ctx, tr, []model.Tweet{tw}, req)
-	slog.InfoContext(ctx, "手动解析单推链接完成",
-		"status_id", tw.ID, "provider", provider, "media_only", req.MediaOnly,
-		"media", mediaCount, "delivered", delivered, "elapsed_ms", time.Since(start).Milliseconds())
-	if delivered > 0 {
-		return "", nil
-	}
-	return "已解析该推文，但消息投递被平台拒绝。", nil
+	return s.deliverManualTweets(ctx, tr, []model.Tweet{tw}, req, start, "手动解析推文 "+tw.ID+"（"+provider+"）", "status_id", tw.ID, "provider", provider), nil
 }
 
-func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport, tweets []model.Tweet, req QueryRequest) (delivered int, mediaCount int) {
+func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport, tweets []model.Tweet, req QueryRequest, start time.Time, label string, attrs ...any) string {
+	mediaCount := 0
 	if req.Config.Translation.Enabled {
 		translate.Enrich(ctx, s.Translator, tweets, translate.Options{
 			Model:        req.Config.Translation.Model,
@@ -221,6 +212,7 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 
 	for _, tw := range tweets {
 		var files []delivery.MediaFile
+		var mediaErr error
 		if sendImg || sendVid {
 			downloaded, cleanup, dlErr := dl.PrepareTweet(ctx, tw, media.PrepareOptions{
 				SendImages:     sendImg,
@@ -231,8 +223,9 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 				TempDir:        req.Config.TempDir,
 			})
 			cleanups = append(cleanups, cleanup)
+			mediaErr = dlErr
 			if dlErr != nil {
-				slog.WarnContext(ctx, "推文媒体下载失败，将继续投递文本",
+				slog.WarnContext(ctx, "推文 "+tw.ID+" 媒体下载失败"+logtext.Cause(dlErr)+"，继续投递可用内容",
 					"status_id", tw.ID, "error", req.Config.SanitizeErr(dlErr))
 			}
 			for _, f := range downloaded {
@@ -246,19 +239,56 @@ func (s *Service) deliverManualTweets(ctx context.Context, tr delivery.Transport
 			HideOriginalWhenTranslated: !req.Config.Translation.ShowOriginal,
 			HideSensitiveQuote:         req.Config.Query.FilterSensitive,
 		})
-		items = append(items, delivery.Item{Rendered: rendered, Files: files})
+		items = append(items, delivery.Item{Rendered: rendered, Files: files, MediaErr: mediaErr})
 	}
 
 	outcomes := s.Delivery.Deliver(ctx, tr, req.SessionID, items, delivery.Options{
 		MergeThreshold: req.Config.Delivery.MergeTweetThreshold,
 		ItemInterval:   req.Config.Delivery.ManualSendInterval,
 	})
+	accepted, partial, unknown, failed, pending, skipped := 0, 0, 0, 0, 0, 0
 	for _, o := range outcomes {
-		if o.Status == model.DeliveryAccepted || o.Status == model.DeliveryPartial || o.Status == model.DeliveryUnknown {
-			delivered++
+		switch o.Status {
+		case model.DeliveryAccepted:
+			accepted++
+		case model.DeliveryPartial:
+			partial++
+		case model.DeliveryUnknown:
+			unknown++
+		case model.DeliveryPending:
+			pending++
+		case model.DeliverySkipped:
+			skipped++
+		default:
+			failed++
 		}
 	}
-	return delivered, mediaCount
+	elapsed := time.Since(start).Milliseconds()
+	summary := fmt.Sprintf("%s，获取 %d 条，成功投递 %d 条，准备媒体 %d 个", label, len(tweets), accepted, mediaCount)
+	for _, v := range []struct {
+		label string
+		n     int
+	}{{"部分送达", partial}, {"回执未知", unknown}, {"失败", failed}, {"未提交", pending}, {"跳过", skipped}} {
+		if v.n > 0 {
+			summary += fmt.Sprintf("，%s %d 条", v.label, v.n)
+		}
+	}
+	write := slog.InfoContext
+	if accepted != len(tweets) {
+		write = slog.WarnContext
+	}
+	attrs = append(attrs, "media_only", req.MediaOnly, "tweets", len(tweets), "media", mediaCount, "delivered", accepted, "partial", partial, "unknown", unknown, "failed", failed, "pending", pending, "skipped", skipped, "elapsed_ms", elapsed)
+	write(ctx, summary+fmt.Sprintf("，耗时 %d 毫秒", elapsed), attrs...)
+	if accepted+partial > 0 {
+		return ""
+	}
+	if unknown > 0 {
+		return "平台未确认消息是否送达，为避免重复推送，本次不重发。"
+	}
+	if skipped == len(tweets) {
+		return "已获取推文，但没有可投递的内容。"
+	}
+	return "已获取推文，但消息未能送达。"
 }
 
 // PreviewLinks 对聊天中合法的推文链接执行自动解析与投递；仅在发送成功后登记防抖。
@@ -280,19 +310,19 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 			return nil
 		}
 		if s.isPreviewDebounced(sid, link.StatusID) {
-			slog.DebugContext(ctx, "推文链接自动解析命中防抖窗口，已跳过", "sid", sid, "status_id", link.StatusID)
+			slog.DebugContext(ctx, "推文 "+link.StatusID+" 已在本会话解析，跳过重复链接", "sid", sid, "status_id", link.StatusID)
 			continue
 		}
 		start := time.Now()
 		tw, provider, err := router.ResolveStatus(ctx, link, cfg.Preview.PreferredSource)
 		if err != nil {
-			slog.WarnContext(ctx, "推文链接自动解析失败",
+			slog.WarnContext(ctx, "自动解析推文 "+link.StatusID+" 失败"+logtext.Cause(err),
 				"sid", sid, "status_id", link.StatusID, "elapsed_ms", time.Since(start).Milliseconds(),
 				"error", cfg.SanitizeErr(err))
 			continue
 		}
 		if cfg.Query.FilterSensitive && tw.Sensitive {
-			slog.DebugContext(ctx, "推文链接自动解析因敏感标记被过滤",
+			slog.DebugContext(ctx, "自动解析推文 "+tw.ID+"，已过滤敏感内容",
 				"sid", sid, "status_id", tw.ID, "provider", provider)
 			continue
 		}
@@ -316,7 +346,7 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 			TempDir:        cfg.TempDir,
 		})
 		if dlErr != nil {
-			slog.WarnContext(ctx, "推文链接媒体下载失败，将继续投递文本",
+			slog.WarnContext(ctx, "自动解析推文 "+tw.ID+" 媒体下载失败"+logtext.Cause(dlErr)+"，继续投递可用内容",
 				"status_id", tw.ID, "error", cfg.SanitizeErr(dlErr))
 		}
 		files := make([]delivery.MediaFile, 0, len(downloaded))
@@ -330,15 +360,23 @@ func (s *Service) PreviewLinks(ctx context.Context, target ReplyTarget, sid stri
 			HideOriginalWhenTranslated: !cfg.Translation.ShowOriginal,
 			HideSensitiveQuote:         cfg.Query.FilterSensitive,
 		})
-		outcomes := s.Delivery.Deliver(ctx, tr, sid, []delivery.Item{{Rendered: rendered, Files: files}}, delivery.Options{})
+		outcomes := s.Delivery.Deliver(ctx, tr, sid, []delivery.Item{{Rendered: rendered, Files: files, MediaErr: dlErr}}, delivery.Options{})
 		cleanup()
 
-		if len(outcomes) > 0 && (outcomes[0].Status == model.DeliveryAccepted || outcomes[0].Status == model.DeliveryPartial) {
-			s.recordPreviewDebounce(sid, link.StatusID)
-			slog.InfoContext(ctx, "推文链接自动解析完成",
-				"sid", sid, "status_id", tw.ID, "provider", provider,
-				"media", len(files), "elapsed_ms", time.Since(start).Milliseconds())
+		out := delivery.Outcome{Status: model.DeliveryUnknown}
+		if len(outcomes) > 0 {
+			out = outcomes[0]
 		}
+		if out.Status == model.DeliveryAccepted || out.Status == model.DeliveryPartial {
+			s.recordPreviewDebounce(sid, link.StatusID)
+		}
+		write := slog.InfoContext
+		if out.Status != model.DeliveryAccepted {
+			write = slog.WarnContext
+		}
+		elapsed := time.Since(start).Milliseconds()
+		write(ctx, fmt.Sprintf("自动解析推文 %s（%s），%s%s，准备媒体 %d 个，耗时 %d 毫秒", tw.ID, provider, logtext.Status(out.Status), logtext.Cause(out.Err), len(files), elapsed),
+			"sid", sid, "status_id", tw.ID, "provider", provider, "status", out.Status, "error", cfg.SanitizeErr(out.Err), "media", len(files), "elapsed_ms", elapsed)
 	}
 	return nil
 }

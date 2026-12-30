@@ -195,7 +195,7 @@ func parseTimelineItemNode(item *xhtml.Node, instanceBase, fallbackUser string) 
 		sourceUser = authorUser
 	}
 
-	publishedAt, publishedText := parseNitterDate(pubTitle)
+	publishedAt := parseNitterDate(pubTitle)
 	return model.Tweet{
 		ID:             statusLink.StatusID,
 		Username:       sourceUser,
@@ -204,7 +204,6 @@ func parseTimelineItemNode(item *xhtml.Node, instanceBase, fallbackUser string) 
 		Text:           tweetText,
 		URL:            model.CanonicalStatusURL(authorUser, statusLink.StatusID),
 		PublishedAt:    publishedAt,
-		PublishedText:  publishedText,
 		IsRepost:       isRepost,
 		RepostedBy:     repostedBy,
 		HasAuthorMedia: hasAuthorMd || len(mediaItems) > 0,
@@ -329,10 +328,10 @@ func extractRetweetUser(text string) string {
 	return model.NormalizeUsername(fields[0])
 }
 
-func parseNitterDate(raw string) (time.Time, string) {
+func parseNitterDate(raw string) time.Time {
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "·", ""))
 	if s == "" {
-		return time.Time{}, ""
+		return time.Time{}
 	}
 	for _, layout := range []string{
 		"Jan 2, 2006 3:04 PM UTC",
@@ -342,10 +341,10 @@ func parseNitterDate(raw string) (time.Time, string) {
 	} {
 		if t, err := time.Parse(layout, s); err == nil {
 			utc := t.UTC()
-			return utc, utc.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
+			return utc
 		}
 	}
-	return time.Time{}, raw
+	return time.Time{}
 }
 
 func containsClass(root *xhtml.Node, class string) bool {

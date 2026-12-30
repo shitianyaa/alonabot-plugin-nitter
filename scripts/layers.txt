@@ -3,6 +3,7 @@
 # L0: 领域模型与网络基础（零 SDK 依赖）
 internal/model:
 internal/network:
+internal/logtext: internal/model
 
 # L1: 配置与受管 SQLite 运行态存储
 internal/config: internal/model internal/network
@@ -12,17 +13,17 @@ internal/store: internal/model
 internal/source/fxtwitter: internal/model internal/network
 internal/source/vxtwitter: internal/model internal/network
 internal/source/nitter: internal/model internal/network
-internal/source: internal/model internal/network internal/source/fxtwitter internal/source/nitter internal/source/vxtwitter
+internal/source: internal/logtext internal/model internal/network internal/source/fxtwitter internal/source/nitter internal/source/vxtwitter
 internal/media: internal/model internal/network
-internal/translate: internal/model
+internal/translate: internal/logtext internal/model
 internal/render: internal/model
-internal/delivery: internal/model internal/render
+internal/delivery: internal/logtext internal/model internal/render
 
 internal/runenv: internal/config internal/media internal/network internal/source
 
 # L3: 用例编排层（查询预览 vs 订阅调度）
-internal/query: internal/runenv internal/delivery internal/media internal/model internal/render internal/source internal/translate
-internal/subscription: internal/runenv internal/config internal/delivery internal/media internal/model internal/render internal/source internal/store internal/translate
+internal/query: internal/logtext internal/runenv internal/delivery internal/media internal/model internal/render internal/source internal/translate
+internal/subscription: internal/logtext internal/runenv internal/config internal/delivery internal/media internal/model internal/render internal/source internal/store internal/translate
 
 # L4: 聊天命令与被动预览薄入口（入口之间互不引用）
 internal/command: internal/config internal/model internal/query internal/render internal/subscription

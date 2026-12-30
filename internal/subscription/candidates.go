@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/runenv"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source"
@@ -59,9 +60,12 @@ func (r *checkRun) scan(ctx context.Context, progress map[string]sourceProgress)
 
 	fetchOpts := source.FetchOptions{
 		Count:         20,
-		MaxPages:      max(snap.Fetch.HTMLMaxPages, 2),
+		MaxPages:      source.BloggerPages,
 		FilterReposts: group.FilterReposts,
 		SkipPlainText: group.FilterPlainText || r.mediaOnly(),
+	}
+	if group.Type == model.GroupList {
+		fetchOpts.MaxPages = source.ListPages
 	}
 	scans := s.fetchGroupSources(ctx, snap, group, sources, stopBySource, fetchOpts)
 	return scans, ctx.Err()
@@ -85,11 +89,11 @@ func (r *checkRun) collect(ctx context.Context) error {
 		scan := scans[srcKey]
 		if scan.Status == model.FetchFailed {
 			report.FailedSources++
-			log.WarnContext(ctx, "订阅来源抓取失败", "source", srcKey, "attempts", scan.Attempts,
+			log.WarnContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 抓取失败"+logtext.Cause(scan.Err), "source", srcKey, "attempts", scan.Attempts,
 				"error", snap.SanitizeErr(scan.Err))
 			continue
 		}
-		log.DebugContext(ctx, "订阅来源抓取完成", "source", srcKey, "status", scan.Status,
+		log.DebugContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 抓取完成", "source", srcKey, "status", scan.Status,
 			"tweets", len(scan.Tweets), "scanned", len(scan.ScannedIDs), "attempts", scan.Attempts)
 		state := progress[srcKey]
 		wm := state.watermark
@@ -98,6 +102,7 @@ func (r *checkRun) collect(ctx context.Context) error {
 		if !wm.Initialized || state.recovery {
 			if scan.Status == model.FetchEmpty && group.Type == model.GroupList && !wm.Initialized {
 				// List 首轮真空时维持未初始化，待实际有帖后再建基线。
+				report.WaitingBaseline++
 				continue
 			}
 			if err := s.Store.MarkSeen(ctx, groupKey, srcKey, scan.ScannedIDs, false); err != nil {
@@ -106,7 +111,7 @@ func (r *checkRun) collect(ctx context.Context) error {
 			if err := s.Store.SaveWatermark(ctx, groupKey, srcKey, true, scan.TopAnchorIDs); err != nil {
 				return err
 			}
-			log.DebugContext(ctx, "订阅来源已建立基线", "source", srcKey, "recovery", state.recovery, "scanned", len(scan.ScannedIDs))
+			log.DebugContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 已建立基线", "source", srcKey, "recovery", state.recovery, "scanned", len(scan.ScannedIDs))
 			if state.recovery {
 				report.Rebuilt++
 			} else {
@@ -118,8 +123,11 @@ func (r *checkRun) collect(ctx context.Context) error {
 		if !scan.Complete {
 			if group.Type != model.GroupList || len(wm.AnchorIDs) == 0 || len(scan.TopAnchorIDs) == 0 {
 				report.FailedSources++
-				log.WarnContext(ctx, "订阅扫描不完整，保留旧水位并跳过该来源", "source", srcKey)
+				log.WarnContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 扫描不完整，保留旧水位", "source", srcKey)
 				continue
+			}
+			if group.MaxTweetsPerCheck > 0 {
+				log.WarnContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 扫描不完整，按每轮上限处理后重建基线", "source", srcKey)
 			}
 			if group.MaxTweetsPerCheck == 0 {
 				if err := s.Store.MarkSeen(ctx, groupKey, srcKey, scan.TopAnchorIDs, false); err != nil {
@@ -129,7 +137,7 @@ func (r *checkRun) collect(ctx context.Context) error {
 					return err
 				}
 				report.Rebuilt++
-				log.WarnContext(ctx, "List 扫描不完整且未限制推送数量，已重建基线并跳过积压", "source", srcKey)
+				log.WarnContext(ctx, logtext.Prefix(ctx)+"来源 "+srcKey+" 扫描不完整，已重建基线并跳过积压", "source", srcKey)
 				continue
 			}
 		}
@@ -203,6 +211,7 @@ func (r *checkRun) collect(ctx context.Context) error {
 			return model.CompareStatusID(b.tweet.ID, a.tweet.ID)
 		})
 		overflow := allCandidates[group.MaxTweetsPerCheck:]
+		report.LimitSkipped = len(overflow)
 		allCandidates = allCandidates[:group.MaxTweetsPerCheck]
 		for _, c := range overflow {
 			r.skip(ctx, c.ownerSource, c.tweet.ID, "limit")
@@ -244,6 +253,9 @@ func (s *Service) fetchGroupSources(
 		listID := strings.TrimPrefix(srcKey, "list:")
 		srcOpts := opts
 		srcOpts.StopAtIDs = stopBySource[srcKey]
+		if len(srcOpts.StopAtIDs) == 0 {
+			srcOpts.MaxPages = source.BaselinePages
+		}
 		results[srcKey] = router.FetchList(ctx, listID, srcOpts)
 	}
 	return results

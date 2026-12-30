@@ -22,6 +22,12 @@ const (
 	ProxyNitter ProxyScope = "nitter"
 )
 
+// 生产和真实联调使用相同的单次请求预算。
+const (
+	DefaultRequestTimeout = 12 * time.Second
+	DefaultMediaTimeout   = 25 * time.Second
+)
+
 // DefaultUserAgent 是公共 API 与媒体下载的默认 UA。
 const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -36,10 +42,10 @@ type Clients struct {
 // NewClients 按超时和代理范围构建共享客户端，代理配置非法时直接返回错误。
 func NewClients(reqTimeout, mediaTimeout time.Duration, proxyEnabled bool, scope ProxyScope, proxyRaw string) (*Clients, error) {
 	if reqTimeout <= 0 {
-		reqTimeout = 15 * time.Second
+		reqTimeout = DefaultRequestTimeout
 	}
 	if mediaTimeout <= 0 {
-		mediaTimeout = 25 * time.Second
+		mediaTimeout = DefaultMediaTimeout
 	}
 	var proxyURL *url.URL
 	effectiveScope := ProxyOff

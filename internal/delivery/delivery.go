@@ -4,6 +4,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/AlonaBot/AlonaBot/sdk/message"
 	"github.com/AlonaBot/AlonaBot/sdk/send"
 
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/render"
 )
@@ -44,30 +46,30 @@ type Item struct {
 	Rendered    render.RenderedTweet
 	Files       []MediaFile
 	Preuploaded []UploadedMedia
+	MediaErr    error // 有附件准备失败，正文成功时应计为部分送达。
 }
 
-// PreuploadItems 将多目标共用的一批本地媒体提前上传一次至 Core，供所有目标会话复用 MediaRef。
-func PreuploadItems(ctx context.Context, tr Transport, items []Item) []Item {
-	out := make([]Item, len(items))
-	copy(out, items)
-	for i := range out {
-		if len(out[i].Preuploaded) > 0 || len(out[i].Files) == 0 {
+// UploadFiles 在提交消息前上传附件，保留成功结果并返回第一个错误。
+func UploadFiles(ctx context.Context, tr Transport, files []MediaFile) ([]UploadedMedia, error) {
+	var uploaded []UploadedMedia
+	var firstErr error
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return uploaded, ctx.Err()
+		}
+		ref, err := tr.Upload(ctx, f.Path, f.MIME)
+		if err == nil && ref == nil {
+			err = errors.New("媒体上传未返回引用")
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
-		for _, f := range out[i].Files {
-			if ctx.Err() != nil {
-				break
-			}
-			ref, err := tr.Upload(ctx, f.Path, f.MIME)
-			if err != nil {
-				slog.WarnContext(ctx, "预上传推文媒体至 Core 失败",
-					"tweet_id", out[i].Rendered.Tweet.ID, "error", err)
-				continue
-			}
-			out[i].Preuploaded = append(out[i].Preuploaded, UploadedMedia{Kind: f.Kind, Ref: ref})
-		}
+		uploaded = append(uploaded, UploadedMedia{Kind: f.Kind, Ref: ref})
 	}
-	return out
+	return uploaded, firstErr
 }
 
 // Options 控制一次批次发送的合并、降级与节奏策略。
@@ -204,43 +206,56 @@ func (s *Service) Deliver(ctx context.Context, tr Transport, sid string, items [
 
 	// 1. 优先复用预上传的 MediaRef（避免多目标重复上传），否则按平台支持现场上传。
 	uploaded := make([][]UploadedMedia, len(items))
+	mediaErr := make([]error, len(items))
 	for i, item := range items {
-		if len(item.Preuploaded) > 0 {
-			for _, u := range item.Preuploaded {
-				if u.Kind == model.MediaImage && !caps.Image {
-					continue
-				}
-				if (u.Kind == model.MediaVideo || u.Kind == model.MediaDynamic) && !caps.Video {
-					continue
-				}
+		mediaErr[i] = item.MediaErr
+		for _, u := range item.Preuploaded {
+			if caps.supports(u.Kind) {
 				uploaded[i] = append(uploaded[i], u)
 			}
+		}
+		var files []MediaFile
+		for _, f := range item.Files {
+			if caps.supports(f.Kind) {
+				files = append(files, f)
+			}
+		}
+		refs, err := UploadFiles(ctx, tr, files)
+		uploaded[i] = append(uploaded[i], refs...)
+		if err != nil {
+			slog.WarnContext(ctx, logtext.Prefix(ctx)+"推文 "+item.Rendered.Tweet.ID+" 媒体上传失败"+logtext.Cause(err), "tweet_id", item.Rendered.Tweet.ID)
+			mediaErr[i] = err
+		}
+	}
+	var results []Outcome
+	if caps.Forward && opts.MergeThreshold > 0 && len(items) >= opts.MergeThreshold {
+		results = s.deliverForward(ctx, tr, sid, caps, items, uploaded, opts)
+	} else {
+		results = s.deliverDirect(ctx, tr, sid, caps, items, uploaded, opts)
+	}
+	for i, err := range mediaErr {
+		results[i].TweetID = items[i].Rendered.Tweet.ID
+		if err == nil {
 			continue
 		}
-		for _, f := range item.Files {
-			if ctx.Err() != nil {
-				break
-			}
-			if f.Kind == model.MediaImage && !caps.Image {
-				continue
-			}
-			if (f.Kind == model.MediaVideo || f.Kind == model.MediaDynamic) && !caps.Video {
-				continue
-			}
-			ref, err := tr.Upload(ctx, f.Path, f.MIME)
-			if err != nil {
-				slog.WarnContext(ctx, "上传推文媒体至 Core 失败", "sid", sid, "tweet_id", item.Rendered.Tweet.ID, "error", err)
-				continue
-			}
-			uploaded[i] = append(uploaded[i], UploadedMedia{Kind: f.Kind, Ref: ref})
+		switch results[i].Status {
+		case model.DeliveryAccepted:
+			results[i].Status = model.DeliveryPartial
+		case model.DeliverySkipped:
+			results[i].Status = model.DeliveryFailed
+		default:
+			continue
 		}
+		results[i].Err = err
 	}
+	return results
+}
 
-	// 2. 支持合并转发（如 OneBot 11）且满足阈值时走合并转发分块。
-	if caps.Forward && opts.MergeThreshold > 0 && len(items) >= opts.MergeThreshold {
-		return s.deliverForward(ctx, tr, sid, caps, items, uploaded, opts)
+func (caps SessionCaps) supports(kind model.MediaKind) bool {
+	if kind == model.MediaVideo || kind == model.MediaDynamic {
+		return caps.Video
 	}
-	return s.deliverDirect(ctx, tr, sid, caps, items, uploaded, opts)
+	return caps.Image
 }
 
 func pending(items []Item, err error) []Outcome {
@@ -290,7 +305,7 @@ func (s *Service) deliverForward(ctx context.Context, tr Transport, sid string, 
 				copy(out[start:], pending(items[start:], err))
 				break
 			}
-			slog.WarnContext(ctx, "合并转发被拒，当前分块改为逐条发送", "sid", sid, "count", len(ids))
+			slog.WarnContext(ctx, fmt.Sprintf("%s合并转发被拒，当前 %d 条推文改为逐条发送", logtext.Prefix(ctx), len(ids)), "sid", sid, "count", len(ids))
 			copy(out[start:end], s.deliverDirect(ctx, tr, sid, caps, items[start:end], uploaded[start:end], opts))
 			for _, r := range out[start:end] {
 				if r.Status == model.DeliveryPending {
@@ -357,10 +372,6 @@ func (s *Service) deliverOneDirect(ctx context.Context, tr Transport, sid string
 
 func (s *Service) deliverTelegram(ctx context.Context, tr Transport, sid string, caps *SessionCaps, rendered render.RenderedTweet, mediaList []UploadedMedia) Outcome {
 	tweetID := rendered.Tweet.ID
-	text := rendered.MarkdownText
-	if !caps.Markdown {
-		text = rendered.PlainText
-	}
 	limit := caps.TextLimit
 	if limit <= 0 {
 		limit = 4096
@@ -369,22 +380,26 @@ func (s *Service) deliverTelegram(ctx context.Context, tr Transport, sid string,
 	if captionLimit <= 0 {
 		captionLimit = telegramCaptionUTF16
 	}
-
-	// 1. 若有正文且（无媒体 或 正文超过相册 caption 上限），先分段发送正文。
-	sentText := false
+	plain := rendered.PlainText
+	sentText := !rendered.SuppressText && strings.TrimSpace(plain) != "" && (len(mediaList) == 0 || utf16Len(plain) > captionLimit)
 	var lastOut Outcome
-	if !rendered.SuppressText && strings.TrimSpace(text) != "" && (len(mediaList) == 0 || utf16Len(text) > captionLimit) {
-		chunks := splitUTF16(text, limit)
-		for _, chunk := range chunks {
-			out := s.sendTextOrMarkdown(ctx, tr, sid, caps, chunk, rendered.PlainText)
-			lastOut = out
-			if out.Status != model.DeliveryAccepted {
-				return out
+	if sentText {
+		// 长文按纯文本切分，避免切断 Markdown 标记，降级也只发送当前段。
+		if caps.Markdown && utf16Len(rendered.MarkdownText) <= limit && utf16Len(plain) <= limit {
+			lastOut = s.sendTextOrMarkdown(ctx, tr, sid, caps, rendered.MarkdownText, plain)
+			if lastOut.Status != model.DeliveryAccepted {
+				return lastOut
+			}
+		} else {
+			for _, chunk := range splitUTF16(plain, limit) {
+				res, err := tr.Send(ctx, sid, message.Text(chunk))
+				lastOut = combine(lastOut, outcomeFromResult(tweetID, res, err))
+				if lastOut.Status != model.DeliveryAccepted {
+					return lastOut
+				}
 			}
 		}
-		sentText = true
 	}
-
 	if len(mediaList) == 0 {
 		if sentText {
 			return lastOut
@@ -409,10 +424,9 @@ func (s *Service) deliverTelegram(ctx context.Context, tr Transport, sid string,
 			}
 		}
 		res, err := tr.Send(ctx, sid, chain, send.Options{KeepSegmentIndexes: true})
-		out := outcomeFromResult(tweetID, res, err)
-		lastOut = out
-		if out.Status != model.DeliveryAccepted {
-			return out
+		lastOut = combine(lastOut, outcomeFromResult(tweetID, res, err))
+		if lastOut.Status != model.DeliveryAccepted {
+			return lastOut
 		}
 	}
 	return lastOut
@@ -432,14 +446,9 @@ func (s *Service) deliverMarkdownWithMedia(ctx context.Context, tr Transport, si
 	for _, m := range mediaList {
 		res, err := tr.Send(ctx, sid, message.Chain{mediaSegment(m)})
 		out := outcomeFromResult(tweetID, res, err)
-		if !hasText {
-			lastOut = out
-		}
-		if out.Status == model.DeliveryUnknown {
-			return out
-		}
-		if out.Status != model.DeliveryAccepted && !hasText {
-			return out
+		lastOut = combine(lastOut, out)
+		if lastOut.Status == model.DeliveryUnknown {
+			return lastOut
 		}
 	}
 	if !hasText && len(mediaList) == 0 {
@@ -448,28 +457,49 @@ func (s *Service) deliverMarkdownWithMedia(ctx context.Context, tr Transport, si
 	return lastOut
 }
 
+// combine 合并同一条推文的物理回执，结果未知优先，后续成功不能覆盖已有失败。
+func combine(prev, next Outcome) Outcome {
+	if prev.Status == "" || next.Status == model.DeliveryUnknown {
+		return next
+	}
+	if prev.Status == model.DeliveryUnknown {
+		return prev
+	}
+	if prev.Status == next.Status {
+		return next
+	}
+	if next.Status == model.DeliveryAccepted {
+		prev, next = next, prev
+	}
+	if next.MessageRef == "" {
+		next.MessageRef = prev.MessageRef
+	}
+	if next.Err == nil {
+		next.Err = prev.Err
+	}
+	next.Status = model.DeliveryPartial
+	return next
+}
+
 func (s *Service) sendTextOrMarkdown(ctx context.Context, tr Transport, sid string, caps *SessionCaps, mdText, plainText string) Outcome {
 	if caps.Markdown {
 		md := message.Markdown(mdText)
 		res, err := tr.Send(ctx, sid, md)
 		status := classifySendResult(res, err)
-		if status == model.DeliveryAccepted || status == model.DeliveryUnknown {
+		if status != model.DeliveryRejected {
 			return outcomeFromResult("", res, err)
 		}
 		// Markdown 被平台拒绝或报不支持/无权限时，立即退纯文本并记住该会话降级状态。
 		code := errcode.Of(err)
-		if code == errcode.Unsupported || code == errcode.PermissionDenied || status == model.DeliveryRejected {
-			slog.InfoContext(ctx, "目标会话拒绝原生 Markdown，已自动降级纯文本并记忆", "sid", sid, "code", code.String())
-			caps.Markdown = false
-			s.markdownFallback.Store(sid, true)
-			fallback := plainText
-			if strings.TrimSpace(fallback) == "" {
-				fallback = md.PlainText().Text
-			}
-			res2, err2 := tr.Send(ctx, sid, message.Text(fallback))
-			return outcomeFromResult("", res2, err2)
+		slog.InfoContext(ctx, logtext.Prefix(ctx)+"目标会话拒绝 Markdown，改用纯文本", "sid", sid, "code", code.String())
+		caps.Markdown = false
+		s.markdownFallback.Store(sid, true)
+		fallback := plainText
+		if strings.TrimSpace(fallback) == "" {
+			fallback = md.PlainText().Text
 		}
-		return outcomeFromResult("", res, err)
+		res2, err2 := tr.Send(ctx, sid, message.Text(fallback))
+		return outcomeFromResult("", res2, err2)
 	}
 	res, err := tr.Send(ctx, sid, message.Text(plainText))
 	return outcomeFromResult("", res, err)
@@ -526,13 +556,17 @@ func classifySendResult(res *message.SendResult, err error) model.DeliveryStatus
 			return model.DeliveryRejected
 		case message.SendPartial:
 			// 部分段成功时检查是否已有任意段被平台接受；若有则按部分成功（不可盲目重发整条）。
+			accepted := false
 			for _, p := range res.PartResults {
 				if p.Status == message.PartAccepted {
-					return model.DeliveryPartial
+					accepted = true
 				}
 				if p.Status == message.PartUnknown {
 					return model.DeliveryUnknown
 				}
+			}
+			if accepted {
+				return model.DeliveryPartial
 			}
 			return model.DeliveryUnknown
 		case message.SendUnknown:
@@ -540,7 +574,7 @@ func classifySendResult(res *message.SendResult, err error) model.DeliveryStatus
 		}
 	}
 	if err == nil {
-		return model.DeliveryAccepted
+		return model.DeliveryUnknown
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return model.DeliveryUnknown

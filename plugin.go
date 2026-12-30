@@ -4,6 +4,7 @@ package plugin
 import (
 	"context"
 	"embed"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/command"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/config"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/preview"
@@ -100,6 +102,25 @@ func (h *runtimeHolder) close() {
 	}
 }
 
+func logConfig(ctx context.Context, action string, snap config.Snapshot) {
+	preview := "关闭"
+	if snap.Preview.Enabled {
+		preview = "开启"
+	}
+	mode := "仅 Fx"
+	switch snap.Fetch.Backend {
+	case "nitter":
+		mode = "仅自建镜像"
+	case "mix":
+		mode = "Fx 优先，失败后切换自建镜像"
+		if len(snap.Fetch.Instances) == 0 {
+			mode = "Fx 优先，未配置备用镜像"
+		}
+	}
+	slog.InfoContext(ctx, fmt.Sprintf("%s，博主抓取%s，%d 个自建实例，%d 个分组，自动解析链接%s", action, mode, len(snap.Fetch.Instances), len(snap.Groups), preview),
+		"backend", snap.Fetch.Backend, "instances", len(snap.Fetch.Instances), "groups", len(snap.Groups), "preview_enabled", snap.Preview.Enabled)
+}
+
 // New 创建独立的推文订阅插件实例。
 func New() *sdk.Plugin {
 	p := sdk.NewPlugin(component.FromFS(projectFiles))
@@ -117,34 +138,22 @@ func New() *sdk.Plugin {
 
 	p.OnStart(func(ctx context.Context) error {
 		if err := rt.apply(p.Config()); err != nil {
-			slog.ErrorContext(ctx, "推文订阅插件配置校验失败", "error", err)
+			slog.ErrorContext(ctx, "推文订阅插件配置校验失败"+logtext.Cause(err), "error", err)
 			return err
 		}
-		snap := rt.current().Snapshot
-		slog.InfoContext(ctx, "推文订阅插件已启动",
-			"backend", snap.Fetch.Backend,
-			"instances", len(snap.Fetch.Instances),
-			"groups", len(snap.Groups),
-			"preview_enabled", snap.Preview.Enabled,
-		)
+		logConfig(ctx, "推文订阅插件已启动", rt.current().Snapshot)
 		return nil
 	})
 
 	p.OnConfigChanged(func(ctx context.Context, change sdkconfig.Change) error {
 		if err := rt.apply(change.New); err != nil {
-			slog.WarnContext(ctx, "推文订阅配置热重载校验失败，保持旧配置", "error", err)
+			slog.WarnContext(ctx, "推文订阅配置热重载校验失败，保持旧配置"+logtext.Cause(err), "error", err)
 			return err
 		}
-		snap := rt.current().Snapshot
-		slog.InfoContext(ctx, "推文订阅配置热重载完成",
-			"backend", snap.Fetch.Backend,
-			"instances", len(snap.Fetch.Instances),
-			"groups", len(snap.Groups),
-			"preview_enabled", snap.Preview.Enabled,
-		)
+		logConfig(ctx, "推文订阅配置热重载完成", rt.current().Snapshot)
 		if rt.activated.Load() {
 			if err := subSvc.SyncTasks(ctx); err != nil {
-				slog.WarnContext(ctx, "配置热重载后同步定时任务失败", "error", err)
+				slog.WarnContext(ctx, "配置热重载后同步定时任务失败"+logtext.Cause(err), "error", err)
 			}
 		}
 		return nil
@@ -158,10 +167,10 @@ func New() *sdk.Plugin {
 			rt.tempDir.Store(&dir)
 		}
 		if err := st.RecoverInterrupted(ctx); err != nil {
-			slog.WarnContext(ctx, "启动恢复中断投递状态失败", "error", err)
+			slog.WarnContext(ctx, "启动恢复中断投递状态失败"+logtext.Cause(err), "error", err)
 		}
 		if err := subSvc.SyncTasks(ctx); err != nil {
-			slog.WarnContext(ctx, "插件激活时同步定时任务失败", "error", err)
+			slog.WarnContext(ctx, "插件激活时同步定时任务失败"+logtext.Cause(err), "error", err)
 		}
 	})
 

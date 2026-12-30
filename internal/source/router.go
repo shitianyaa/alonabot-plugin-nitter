@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/network"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source/fxtwitter"
@@ -15,7 +17,14 @@ import (
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/source/vxtwitter"
 )
 
-const fxMaxConcurrency = 3
+// 各场景的抓取上限，满足数量或命中旧记录时提前结束。
+const (
+	BaselinePages   = 1
+	QueryPages      = 2
+	MediaQueryPages = 3
+	BloggerPages    = 3
+	ListPages       = 5
+)
 
 // FetchOptions 控制一次博主或 List 的统一抓取参数。
 type FetchOptions struct {
@@ -68,19 +77,29 @@ func (r *Router) FetchBlogger(ctx context.Context, username string, opts FetchOp
 		if fxRes.Status != model.FetchFailed && fxRes.Complete {
 			return fxRes
 		}
-		if r.Nitter == nil || len(r.Nitter.Instances) == 0 {
+		if ctx.Err() != nil || r.Nitter == nil || len(r.Nitter.Instances) == 0 {
 			return fxRes
 		}
 		nRes := r.nitterFetchUser(ctx, username, opts)
-		if nRes.Status != model.FetchFailed {
-			nRes.Attempts = append([]string{"fx:fallback"}, nRes.Attempts...)
-			return nRes
-		}
-		if fxRes.Status != model.FetchFailed {
+		nRes.Attempts = fallbackAttempts(ctx, username, fxRes, nRes)
+		if nRes.Status == model.FetchFailed && fxRes.Status != model.FetchFailed {
+			fxRes.Attempts = nRes.Attempts
 			return fxRes
 		}
 		return nRes
 	}
+}
+
+func fallbackAttempts(ctx context.Context, user string, fx, mirror model.ScanResult) []string {
+	attempts := append(append(fx.Attempts, "fx:fallback"), mirror.Attempts...)
+	if mirror.Complete && mirror.Status != model.FetchFailed {
+		reason := "Fx 扫描不完整"
+		if fx.Status == model.FetchFailed {
+			reason = "Fx 抓取失败" + logtext.Cause(fx.Err)
+		}
+		slog.InfoContext(ctx, logtext.Prefix(ctx)+"@"+model.NormalizeUsername(user)+" "+reason+"，已通过自建镜像补查", "attempts", attempts, "fx_requests", len(fx.Attempts))
+	}
+	return attempts
 }
 
 // FetchBloggersBatch 批量抓取多个博主：mix 模式下 FxTwitter 限 3 并发并仅对失败项回退 Nitter；
@@ -101,28 +120,18 @@ func (r *Router) FetchBloggersBatch(ctx context.Context, users []string, stopByU
 		return r.Nitter.FetchMergedUsers(ctx, users, stopByUser, toNitterOpts(opts))
 	}
 
-	// FxTwitter 并发受信号量 3 限制。
-	sem := make(chan struct{}, fxMaxConcurrency)
+	// 并发和请求间隔由 Fx 客户端全局控制。
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var failedUsers []string
 
 	for _, u := range users {
-		u := u
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				mu.Lock()
-				out[u] = model.ScanResult{SourceKey: u, Status: model.FetchFailed, Err: ctx.Err()}
-				mu.Unlock()
-				return
-			}
+		wg.Go(func() {
 			uOpts := opts
 			uOpts.StopAtIDs = stopByUser[u]
+			if len(uOpts.StopAtIDs) == 0 {
+				uOpts.MaxPages = BaselinePages
+			}
 			res := r.fxFetch(ctx, u, uOpts)
 			mu.Lock()
 			out[u] = res
@@ -130,18 +139,20 @@ func (r *Router) FetchBloggersBatch(ctx context.Context, users []string, stopByU
 				failedUsers = append(failedUsers, u)
 			}
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 
-	if r.Backend == "mix" && len(failedUsers) > 0 && r.Nitter != nil && len(r.Nitter.Instances) > 0 {
+	if ctx.Err() == nil && r.Backend == "mix" && len(failedUsers) > 0 && r.Nitter != nil && len(r.Nitter.Instances) > 0 {
 		fallback := r.Nitter.FetchMergedUsers(ctx, failedUsers, stopByUser, toNitterOpts(opts))
 		for _, u := range failedUsers {
 			fb := fallback[u]
-			if fb.Status != model.FetchFailed {
-				fb.Attempts = append([]string{"fx:fallback"}, fb.Attempts...)
-				out[u] = fb
+			attempts := fallbackAttempts(ctx, u, out[u], fb)
+			if fb.Status == model.FetchFailed {
+				fb = out[u]
 			}
+			fb.Attempts = attempts
+			out[u] = fb
 		}
 	}
 	return out
@@ -167,6 +178,7 @@ func (r *Router) ResolveStatus(ctx context.Context, link model.StatusLink, prefe
 		first, second = second, first
 	}
 	var errs []string
+	var firstCause string
 	for _, provider := range []string{first, second} {
 		var (
 			tw  model.Tweet
@@ -184,8 +196,12 @@ func (r *Router) ResolveStatus(ctx context.Context, link model.StatusLink, prefe
 			tw, err = r.Fx.ResolveStatus(ctx, link)
 		}
 		if err == nil {
+			if len(errs) > 0 {
+				slog.InfoContext(ctx, fmt.Sprintf("推文 %s 使用 %s 解析失败%s，已改用 %s", link.StatusID, first, firstCause, provider), "status_id", link.StatusID, "provider", provider, "attempts", errs)
+			}
 			return tw, provider, nil
 		}
+		firstCause = logtext.Cause(err)
 		errs = append(errs, fmt.Sprintf("%s: %s", provider, r.sanitize(err)))
 	}
 	return model.Tweet{}, "", fmt.Errorf("无法解析推文链接（%s）", strings.Join(errs, "；"))

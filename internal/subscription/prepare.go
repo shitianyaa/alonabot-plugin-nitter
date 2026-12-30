@@ -2,8 +2,10 @@ package subscription
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/media"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/render"
@@ -12,23 +14,14 @@ import (
 )
 
 type preparedItem struct {
-	cand    selectedCandidate
-	item    delivery.Item
-	cleanup func()
-}
-
-func (r *checkRun) cleanup() {
-	for _, p := range r.prepared {
-		if p.cleanup != nil {
-			p.cleanup()
-		}
-	}
+	cand selectedCandidate
+	item delivery.Item
 }
 
 func (r *checkRun) prepare(ctx context.Context) error {
 	s, snap, group, log := r.service, r.view, r.group, r.log
 	groupKey, allCandidates, mediaOnly := group.Key(), r.candidates, r.mediaOnly()
-	// Stage 3: 准备（翻译 + 媒体下载，单轮临时文件统一 defer 清理）。
+	// Stage 3: 准备（翻译 + 媒体下载，上传后立即清理临时文件）。
 	if group.TranslateEnabled && group.MediaMode == model.MediaModeFull {
 		tweets := make([]model.Tweet, len(allCandidates))
 		for i := range allCandidates {
@@ -70,18 +63,31 @@ func (r *checkRun) prepare(ctx context.Context) error {
 			}
 		}
 
-		// 仅媒体模式且未能获得任何媒体：区分策略跳过与可重试失败（3 次耗尽进 prepare_exhausted）。
-		if mediaOnly && len(files) == 0 {
-			if cleanup != nil {
-				cleanup()
+		// 上传和下载同属提交前的准备阶段。仅媒体模式准备不全时留到下轮，
+		// 避免把上传故障误判为无媒体，也避免为补发附件重复发送已送达的内容。
+		var refs []delivery.UploadedMedia
+		if dlErr == nil || !mediaOnly {
+			var uploadErr error
+			refs, uploadErr = delivery.UploadFiles(ctx, s.Transport, files)
+			if uploadErr != nil {
+				dlErr = uploadErr
 			}
+		}
+		if cleanup != nil {
+			cleanup()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if mediaOnly && (dlErr != nil || len(refs) == 0) {
 			if dlErr != nil {
 				attempts, err := s.Store.IncrementPrepareAttempt(ctx, groupKey, cand.ownerSource, cand.tweet.ID)
 				if err != nil {
 					return err
 				}
 				if attempts >= store.MaxPrepareAttempt {
-					log.WarnContext(ctx, "纯媒体推文准备连续失败已耗尽重试次数", "source", cand.ownerSource, "status_id", cand.tweet.ID,
+					r.report.Failed += len(group.PushTargets)
+					log.WarnContext(ctx, fmt.Sprintf("%s推文 %s 媒体准备失败%s，已耗尽 %d 次尝试", logtext.Prefix(ctx), cand.tweet.ID, logtext.Cause(dlErr), attempts), "source", cand.ownerSource, "status_id", cand.tweet.ID,
 						"attempts", attempts, "error", snap.SanitizeErr(dlErr))
 					for _, target := range group.PushTargets {
 						if err := s.Store.RecordPushHistory(ctx, store.DeliveryRecord{
@@ -100,12 +106,14 @@ func (r *checkRun) prepare(ctx context.Context) error {
 						return err
 					}
 				} else {
-					log.WarnContext(ctx, "订阅媒体准备失败，下轮重试", "source", cand.ownerSource,
+					r.report.Pending += len(group.PushTargets)
+					log.WarnContext(ctx, fmt.Sprintf("%s推文 %s 媒体准备失败%s（%d/%d），下轮重试", logtext.Prefix(ctx), cand.tweet.ID, logtext.Cause(dlErr), attempts, store.MaxPrepareAttempt), "source", cand.ownerSource,
 						"status_id", cand.tweet.ID, "attempts", attempts, "error", snap.SanitizeErr(dlErr))
 					// 第 1、2 次准备失败不写 handled seen，所有关联来源均等待下轮重试。
 				}
 				continue
 			}
+			r.report.Skipped += len(group.PushTargets)
 			r.skip(ctx, cand.ownerSource, cand.tweet.ID, "media_policy")
 			if err := r.finish(ctx, cand, "media_policy_skipped"); err != nil {
 				return err
@@ -114,7 +122,7 @@ func (r *checkRun) prepare(ctx context.Context) error {
 		}
 
 		if dlErr != nil {
-			log.WarnContext(ctx, "订阅媒体下载失败，继续投递文本", "status_id", cand.tweet.ID, "error", snap.SanitizeErr(dlErr))
+			log.WarnContext(ctx, logtext.Prefix(ctx)+"推文 "+cand.tweet.ID+" 媒体准备失败"+logtext.Cause(dlErr)+"，继续投递可用内容", "status_id", cand.tweet.ID, "error", snap.SanitizeErr(dlErr))
 		}
 		rendered := render.FormatTweet(cand.tweet, render.Options{
 			MediaMode:                  group.MediaMode,
@@ -123,9 +131,8 @@ func (r *checkRun) prepare(ctx context.Context) error {
 			HideSensitiveQuote:         group.FilterSensitive,
 		})
 		r.prepared = append(r.prepared, preparedItem{
-			cand:    cand,
-			item:    delivery.Item{Rendered: rendered, Files: files},
-			cleanup: cleanup,
+			cand: cand,
+			item: delivery.Item{Rendered: rendered, Preuploaded: refs, MediaErr: dlErr},
 		})
 	}
 

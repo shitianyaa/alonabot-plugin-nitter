@@ -12,6 +12,7 @@ import (
 
 	"github.com/AlonaBot/AlonaBot/sdk/ai/llm"
 
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 )
 
@@ -121,7 +122,7 @@ func Enrich(ctx context.Context, gen Generator, tweets []model.Tweet, opts Optio
 		}
 		translated, err := translateOne(ctx, gen, opts.Model, promptTpl, s.text)
 		if err != nil {
-			slog.WarnContext(ctx, "推文翻译失败，已保留原文", "error", err)
+			slog.WarnContext(ctx, logtext.Prefix(ctx)+"推文 "+tweets[s.tweetIdx].ID+" 翻译失败"+logtext.Cause(err)+"，保留原文", "error", err)
 			continue
 		}
 		applySlot(tweets, s, translated)
@@ -137,7 +138,7 @@ func translateBatchWithBisect(ctx context.Context, gen Generator, tweets []model
 		if err == nil {
 			applySlot(tweets, batch[0], translated)
 		} else {
-			slog.WarnContext(ctx, "单条回退翻译失败，已保留原文", "error", err)
+			slog.WarnContext(ctx, logtext.Prefix(ctx)+"推文 "+tweets[batch[0].tweetIdx].ID+" 单条翻译失败"+logtext.Cause(err)+"，保留原文", "error", err)
 		}
 		return
 	}
@@ -164,7 +165,7 @@ func translateBatchWithBisect(ctx context.Context, gen Generator, tweets []model
 	}
 
 	// 批量失败或超限时二分拆批重试，避免整批丢失译文。
-	slog.WarnContext(ctx, "批量翻译失败，正在二分拆批重试", "size", len(batch), "error", err)
+	slog.WarnContext(ctx, fmt.Sprintf("%s批量翻译 %d 段失败%s，拆批重试", logtext.Prefix(ctx), len(batch), logtext.Cause(err)), "size", len(batch), "error", err)
 	mid := len(batch) / 2
 	translateBatchWithBisect(ctx, gen, tweets, batch[:mid], modelName, promptTpl)
 	translateBatchWithBisect(ctx, gen, tweets, batch[mid:], modelName, promptTpl)

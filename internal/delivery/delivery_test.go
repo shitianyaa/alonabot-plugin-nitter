@@ -16,10 +16,11 @@ import (
 )
 
 type fakeTransport struct {
-	desc    *message.OutboundDescription
-	sent    []message.Content
-	sendFn  func(idx int, c message.Content) (*message.SendResult, error)
-	uploads int
+	desc     *message.OutboundDescription
+	sent     []message.Content
+	sendFn   func(idx int, c message.Content) (*message.SendResult, error)
+	uploads  int
+	failPath string
 }
 
 func (f *fakeTransport) Send(_ context.Context, _ string, content message.Content, _ ...send.Options) (*message.SendResult, error) {
@@ -35,8 +36,11 @@ func (f *fakeTransport) MessageFormats(_ context.Context, _ string) (*message.Ou
 	return f.desc, nil
 }
 
-func (f *fakeTransport) Upload(_ context.Context, _ string, _ string) (*message.MediaRef, error) {
+func (f *fakeTransport) Upload(_ context.Context, path string, _ string) (*message.MediaRef, error) {
 	f.uploads++
+	if f.failPath != "" && f.failPath == path {
+		return nil, errors.New("upload failure")
+	}
 	return &message.MediaRef{Token: "tok"}, nil
 }
 
@@ -140,6 +144,24 @@ func TestTelegramAlbumAndCaptionSplit(t *testing.T) {
 	if !ok || len(chain) != 2 {
 		t.Fatalf("expected second send to be 2-item album chain, got %T (len=%d)", tr.sent[1], len(chain))
 	}
+
+	for _, status := range []message.SupportStatus{message.SupportUnsupported, message.SupportSupported} {
+		tr.desc.Formats[1].Status = status
+		tr.sent = nil
+		item := sampleItem("11", strings.Repeat("文😀", 3100))
+		out := svc.Deliver(context.Background(), tr, "tg:long", []Item{item}, Options{})
+		var full strings.Builder
+		for _, part := range tr.sent {
+			seg, ok := part.(message.TextSegment)
+			if !ok || utf16Len(seg.Text) > 4096 {
+				t.Fatalf("bad chunk %T", part)
+			}
+			full.WriteString(seg.Text)
+		}
+		if len(out) != 1 || out[0].Status != model.DeliveryAccepted || full.String() != item.Rendered.PlainText {
+			t.Fatal("long text lost or duplicated")
+		}
+	}
 }
 
 func TestQQOfficialMarkdownFallbackAndMemory(t *testing.T) {
@@ -170,25 +192,50 @@ func TestQQOfficialMarkdownFallbackAndMemory(t *testing.T) {
 	if len(tr.sent) != 3 {
 		t.Fatalf("expected 3 total calls (md reject + plain + remembered plain), got %d", len(tr.sent))
 	}
+
+	for _, tc := range []struct {
+		result message.SendStatus
+		want   model.DeliveryStatus
+		calls  int
+	}{
+		{message.SendRejected, model.DeliveryPartial, 3}, {message.SendUnknown, model.DeliveryUnknown, 2},
+	} {
+		tr.sent = nil
+		tr.sendFn = func(i int, _ message.Content) (*message.SendResult, error) {
+			if i == 1 {
+				return &message.SendResult{Status: tc.result}, nil
+			}
+			return &message.SendResult{Status: message.SendAccepted}, nil
+		}
+		photo := MediaFile{Kind: model.MediaImage}
+		res := svc.Deliver(context.Background(), tr, "qq:other", []Item{sampleItem("23", "photos", photo, photo)}, Options{})
+		if res[0].Status != tc.want || len(tr.sent) != tc.calls {
+			t.Fatalf("mixed receipts: %+v, calls %d", res, len(tr.sent))
+		}
+	}
 }
 
-func TestPreuploadItemsReusesMediaAcrossTargets(t *testing.T) {
-	tr := &fakeTransport{
-		desc: &message.OutboundDescription{
-			Formats: []message.Format{
-				{Name: "text", Status: message.SupportSupported},
-				{Name: "image", Status: message.SupportSupported},
-			},
-		},
-	}
-	items := PreuploadItems(context.Background(), tr, []Item{
-		sampleItem("31", "multi target photo", MediaFile{Kind: model.MediaImage, Path: "a.jpg", MIME: "image/jpeg"}),
-	})
-	svc := NewService()
-	svc.Deliver(context.Background(), tr, "tg:group:1", items, Options{})
-	svc.Deliver(context.Background(), tr, "ob:group:2", items, Options{})
-	svc.Deliver(context.Background(), tr, "qq:group:3", items, Options{})
-	if tr.uploads != 1 {
-		t.Fatalf("expected 1 shared upload across 3 targets, got %d", tr.uploads)
+func TestSharedMediaAcrossTargets(t *testing.T) {
+	for _, tc := range []struct {
+		failPath string
+		want     model.DeliveryStatus
+		images   int
+	}{
+		{"", model.DeliveryAccepted, 2}, {"b.jpg", model.DeliveryPartial, 1},
+	} {
+		tr := &fakeTransport{failPath: tc.failPath}
+		refs, err := UploadFiles(t.Context(), tr, []MediaFile{{Kind: model.MediaImage, Path: "a.jpg"}, {Kind: model.MediaImage, Path: "b.jpg"}})
+		item := sampleItem("31", "multi target photo")
+		item.Preuploaded, item.MediaErr = refs, err
+		svc := NewService()
+		for _, sid := range []string{"group:1", "group:2"} {
+			out := svc.Deliver(t.Context(), tr, sid, []Item{item}, Options{})
+			if out[0].Status != tc.want || len(tr.sent[len(tr.sent)-1].(message.Chain)) != 1+tc.images {
+				t.Fatalf("target %s got %+v", sid, out)
+			}
+		}
+		if tr.uploads != 2 {
+			t.Fatalf("expected one attempt per file across targets, got %d", tr.uploads)
+		}
 	}
 }

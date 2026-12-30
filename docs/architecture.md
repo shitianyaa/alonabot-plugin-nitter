@@ -9,6 +9,7 @@
 | `internal/command/` | L4 | 10 条聊天指令注册、参数解析与管理员权限声明（薄入口） |
 | `internal/preview/` | L4 | 基于 Core 原生 `p.Regex` 的推文链接自动解析路由（薄入口） |
 | `internal/query/` | L3 | 手动 `/推文`、`/推图` 与链接自动解析编排、冷却限流与 60 秒防抖 |
+| `internal/logtext/` | L0 | 列表摘要中的分组名、投递状态与安全错误分类 |
 | `internal/runenv/` | L2 | 在请求开始时绑定同一代配置、抓取器、下载器和脱敏器，热更新不改变在途请求 |
 | `internal/subscription/` | L3 | 四阶段订阅推送流水线、动态 Cron/间隔任务同步、暂停/恢复/清理/黑名单/博主导入导出 |
 | `internal/source/` | L2 | 多源抓取路由器；`fxtwitter/`、`vxtwitter/`、`nitter/`（RSS/HTML/List/Shitter 解码）彼此独立 |
@@ -42,16 +43,16 @@ command、preview (L4)
 
 1. `command` 解析 `/推文`、`/推图` 参数，或 `preview` 通过 Core 侧 `p.Regex` 捕获聊天中的状态链接。
 2. 入口叠加会话 Profile 配置后交由 `query.Service` 处理，通过 `query.ReplyTarget` 传递回复能力。
-3. 若输入为单条状态链接，调用 `source.Router.ResolveStatus`（FxTwitter → VxTwitter → 自建实例）；若为博主用户名或主页链接，校验普通用户 15 秒冷却（管理员跳过）后调用 `source.Router.FetchBlogger`。
+3. 若输入为单条状态链接，调用 `source.Router.ResolveStatus`（FxTwitter → VxTwitter）；若为博主用户名或主页链接，校验普通用户 15 秒冷却（管理员跳过）后调用 `source.Router.FetchBlogger`。
 4. 过滤敏感推文后按需调用 `translate.Enrich` 翻译、通过 `media.Downloader` 下载临时文件并用 `render.FormatTweet` 排版。
 5. `delivery.Service.Deliver` 按会话能力发送，结束后 `defer` 立即清理本次临时媒体文件；链接自动解析仅在发送确认成功后登记 60 秒会话防抖。
 
 ### 定时订阅四阶段流水线
 
 1. **同步与触发**：插件激活与配置热重载后，`subscription.Service.SyncTasks` 按每个启用分组的间隔分钟与 `Asia/Shanghai` 每日时刻同步 Core 定时任务（`task.nitter_group_check`）。
-2. **阶段一 · 扫描**：博主分组在过滤转推且多博主时优先按 250 字符预算合并拉取 Nitter RSS，未命中的账号单账号补查；List 分组固定走自建实例的 `/i/lists/<id>/rss` 并按需回退 HTML。
+2. **阶段一 · 扫描**：博主分组按后端选择 Fx JSON 时间线或自建实例。使用自建实例、过滤转推且有多个博主时，按 250 字符预算合并拉取 Nitter RSS，未命中的账号单账号补查；List 分组固定走自建实例的 `/i/lists/<id>/rss` 并按需回退 HTML。
 3. **阶段二 · 基线与去重**：首次运行的分组、清理后或暂停恢复后的分组仅建立基线并写入水位，不补发历史推文；常规轮次过滤黑名单、已送达记录与重复状态 ID，按全组推文 ID 从新到旧选取限额内的推文。
-4. **阶段三 · 媒体预上传与翻译**：按分组开关执行分批翻译；单条推文的媒体只下载一次，并通过 `delivery.PreuploadItems` 向 Core 上传一次生成 `MediaRef`，供本组全部推送目标复用。
+4. **阶段三 · 媒体预上传与翻译**：按分组开关执行分批翻译；单条推文的媒体只下载一次，并通过 `delivery.UploadFiles` 向 Core 上传一次生成 `MediaRef`，供本组全部推送目标复用，随后清理临时文件。
 5. **阶段四 · 逐目标投递与落盘**：媒体上传完成后按实际直发单条或合并分块写入 `sending` 状态，按目标记录完整接受、部分接受、拒绝或失败等终态，未尝试的目标会阻止所有关联来源推进进度；发送状态未知（`unknown`）时绝不重发；插件下次启动时通过 `store.RecoverInterrupted` 将意外中断的 `sending` 转为安全终态。
 
 ## 必须保持的约定

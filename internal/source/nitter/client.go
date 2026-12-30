@@ -19,7 +19,6 @@ const (
 	maxRSSBytes          = 4 << 20
 	maxHTMLBytes         = 6 << 20
 	mergedPathCharBudget = 250
-	mergedMaxPages       = 3
 	defaultInstanceCool  = 60 * time.Second
 )
 
@@ -182,11 +181,17 @@ func (c *Client) FetchList(ctx context.Context, listID string, opts Options) mod
 // FetchMergedUsers 在过滤转推且多博主场景下按 250 字符分批拉取合并 RSS，未确认的账号再单账号补查。
 func (c *Client) FetchMergedUsers(ctx context.Context, users []string, stopByUser map[string]map[string]struct{}, opts Options) map[string]model.ScanResult {
 	results := make(map[string]model.ScanResult, len(users))
+	single := func(u string) model.ScanResult {
+		userOpts := opts
+		userOpts.StopAtIDs = stopByUser[u]
+		if len(userOpts.StopAtIDs) == 0 {
+			userOpts.MaxPages = 1
+		}
+		return c.FetchUser(ctx, u, userOpts)
+	}
 	if len(users) <= 1 || !opts.FilterReposts || len(c.Instances) == 0 {
 		for _, u := range users {
-			uOpts := opts
-			uOpts.StopAtIDs = stopByUser[u]
-			results[u] = c.FetchUser(ctx, u, uOpts)
+			results[u] = single(u)
 		}
 		return results
 	}
@@ -197,9 +202,7 @@ func (c *Client) FetchMergedUsers(ctx context.Context, users []string, stopByUse
 		if !ok {
 			// 整批失败时逐个单账号补查。
 			for _, u := range batch {
-				uOpts := opts
-				uOpts.StopAtIDs = stopByUser[u]
-				results[u] = c.FetchUser(ctx, u, uOpts)
+				results[u] = single(u)
 			}
 			continue
 		}
@@ -210,9 +213,7 @@ func (c *Client) FetchMergedUsers(ctx context.Context, users []string, stopByUse
 				continue
 			}
 			// 合并页里未确认命中基准的账号走单账号补查。
-			uOpts := opts
-			uOpts.StopAtIDs = stopByUser[u]
-			results[u] = c.FetchUser(ctx, u, uOpts)
+			results[u] = single(u)
 		}
 	}
 	return results
@@ -263,10 +264,10 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 
 	var usedLabel string
 	var cursor string
-	var exhausted bool
+
 	fetchedAnyPage := false
 
-	for page := 0; page < mergedMaxPages; page++ {
+	for page := 0; page < max(opts.MaxPages, 1); page++ {
 		tweets, nextMinID, label, err := c.fetchSingleRSSPage(ctx, path, cursor, "")
 		if err != nil {
 			if !fetchedAnyPage {
@@ -277,13 +278,12 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 		fetchedAnyPage = true
 		usedLabel = label
 		if len(tweets) == 0 {
-			exhausted = true
 			break
 		}
 		for _, tw := range tweets {
 			owner := model.NormalizeUsername(tw.AuthorHandle)
 			a, ok := accs[owner]
-			if !ok {
+			if !ok || (page > 0 && len(stopByUser[owner]) == 0) {
 				continue
 			}
 			if _, dup := a.seen[tw.ID]; dup {
@@ -316,7 +316,7 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 		}
 		allConfirmed := true
 		for _, u := range users {
-			if len(stopByUser[u]) == 0 || !accs[u].hitStop {
+			if len(stopByUser[u]) > 0 && !accs[u].hitStop {
 				allConfirmed = false
 				break
 			}
@@ -325,7 +325,6 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 			break
 		}
 		if nextMinID == "" || nextMinID == cursor {
-			exhausted = true
 			break
 		}
 		cursor = nextMinID
@@ -335,7 +334,7 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 	for _, u := range users {
 		a := accs[u]
 		stopSet := stopByUser[u]
-		complete := (len(stopSet) > 0 && a.hitStop) || (len(stopSet) == 0 && exhausted && a.rawCount > 0)
+		complete := (len(stopSet) > 0 && a.hitStop) || (len(stopSet) == 0 && a.rawCount > 0)
 		status := model.FetchIncomplete
 		if complete {
 			switch {
@@ -363,9 +362,7 @@ func (c *Client) fetchMergedBatch(ctx context.Context, users []string, stopByUse
 func (c *Client) fetchRSSChain(ctx context.Context, sourceKey, path, fallbackUser string, opts Options) model.ScanResult {
 	res := model.ScanResult{SourceKey: sourceKey}
 	maxPages := max(opts.MaxPages, 1)
-	if len(opts.StopAtIDs) > 0 && maxPages < 3 {
-		maxPages = 3
-	}
+
 	target := opts.Count
 	if target <= 0 {
 		target = 20
@@ -427,14 +424,17 @@ func (c *Client) fetchRSSChain(ctx context.Context, sourceKey, path, fallbackUse
 		if len(opts.StopAtIDs) == 0 && len(matched) >= target {
 			break
 		}
-		if nextMinID == "" || nextMinID == cursor {
+		if nextMinID != "" && nextMinID == cursor {
+			break
+		}
+		if nextMinID == "" {
 			exhausted = true
 			break
 		}
 		cursor = nextMinID
 	}
 
-	if lastErr != nil && rawTotal == 0 {
+	if lastErr != nil && (rawTotal == 0 || len(opts.StopAtIDs) > 0) {
 		res.Status = model.FetchFailed
 		res.Err = lastErr
 		return res
@@ -527,14 +527,17 @@ func (c *Client) fetchHTMLChain(ctx context.Context, sourceKey, path, fallbackUs
 		if len(opts.StopAtIDs) == 0 && len(matched) >= target {
 			break
 		}
-		if parsed.NextCursor == "" || parsed.NextCursor == cursor {
+		if parsed.NextCursor != "" && parsed.NextCursor == cursor {
+			break
+		}
+		if parsed.NextCursor == "" {
 			exhausted = true
 			break
 		}
 		cursor = parsed.NextCursor
 	}
 
-	if lastErr != nil && rawTotal == 0 {
+	if lastErr != nil && (rawTotal == 0 || len(opts.StopAtIDs) > 0) {
 		res.Status = model.FetchFailed
 		res.Err = lastErr
 		return res

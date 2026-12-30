@@ -71,7 +71,7 @@ func TestLiveMirrorAndPublicResolvers(t *testing.T) {
 	}
 	proxyEnabled := proxyURL != ""
 
-	clients, err := network.NewClients(20*time.Second, 25*time.Second, proxyEnabled, "api", proxyURL)
+	clients, err := network.NewClients(network.DefaultRequestTimeout, network.DefaultMediaTimeout, proxyEnabled, "api", proxyURL)
 	if err != nil {
 		t.Fatalf("new clients: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestLiveMirrorAndPublicResolvers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	var sampleTweet model.Tweet
+	sampleURL := envOrMap("NITTER_PROBE_STATUS_URL", dotenv)
 
 	t.Run("SelfHostedBloggerFetchAndMedia", func(t *testing.T) {
 		user := envOrMap("NITTER_PROBE_USER", dotenv)
@@ -101,7 +101,10 @@ func TestLiveMirrorAndPublicResolvers(t *testing.T) {
 		if res.Status == model.FetchFailed || len(res.Tweets) == 0 {
 			t.Fatalf("self-hosted blogger fetch failed or empty: status=%s err=%s", res.Status, san.Error(res.Err))
 		}
-		sampleTweet = res.Tweets[0]
+		sampleTweet := res.Tweets[0]
+		if sampleURL == "" {
+			sampleURL = sampleTweet.URL
+		}
 		rendered := render.FormatTweet(sampleTweet, render.Options{MediaMode: model.MediaModeFull})
 		if strings.TrimSpace(rendered.PlainText) == "" {
 			t.Fatalf("rendered plain text is empty for tweet %s", sampleTweet.ID)
@@ -142,34 +145,33 @@ func TestLiveMirrorAndPublicResolvers(t *testing.T) {
 				MaxPages:      1,
 				FilterReposts: true,
 			})
-			t.Logf("list_id=%s status=%s tweets=%d complete=%v elapsed=%s attempts=%v err=%q",
-				listID, res.Status, len(res.Tweets), res.Complete, time.Since(start).Round(time.Millisecond), res.Attempts, san.Error(res.Err))
+			t.Logf("list status=%s tweets=%d complete=%v elapsed=%s attempts=%v err=%q",
+				res.Status, len(res.Tweets), res.Complete, time.Since(start).Round(time.Millisecond), res.Attempts, san.Error(res.Err))
 			if res.Status == model.FetchFailed || len(res.Tweets) == 0 {
 				t.Fatalf("self-hosted list fetch failed or empty: status=%s err=%s", res.Status, san.Error(res.Err))
 			}
-			if sampleTweet.ID == "" {
-				sampleTweet = res.Tweets[0]
+			if sampleURL == "" {
+				sampleURL = res.Tweets[0].URL
 			}
 		})
 	}
 
-	if sampleTweet.ID != "" {
+	if sampleURL != "" {
 		t.Run("PublicLinkResolveFxAndVx", func(t *testing.T) {
-			link, ok := model.ParseStatusLink(sampleTweet.URL)
+			link, ok := model.ParseStatusLink(sampleURL)
 			if !ok {
-				t.Fatalf("invalid sample status url: %s", sampleTweet.URL)
+				t.Fatal("invalid probe status URL")
 			}
-			twFx, provFx, errFx := router.ResolveStatus(ctx, link, "FxTwitter")
-			t.Logf("resolve(pref=FxTwitter): provider=%s id=%s author=@%s media=%d err=%q",
-				provFx, twFx.ID, twFx.AuthorHandle, len(twFx.Media), san.Error(errFx))
-			if errFx != nil {
-				t.Fatalf("ResolveStatus(FxTwitter) failed: %s", san.Error(errFx))
-			}
-			twVx, provVx, errVx := router.ResolveStatus(ctx, link, "VxTwitter")
-			t.Logf("resolve(pref=VxTwitter): provider=%s id=%s author=@%s media=%d err=%q",
-				provVx, twVx.ID, twVx.AuthorHandle, len(twVx.Media), san.Error(errVx))
-			if errVx != nil {
-				t.Logf("VxTwitter preferred returned error (may be rate-limited/unavailable): %s", san.Error(errVx))
+			for _, pref := range []string{"FxTwitter", "VxTwitter"} {
+				tw, provider, err := router.ResolveStatus(ctx, link, pref)
+				if err != nil {
+					t.Errorf("resolve preferred=%s: %s", pref, san.Error(err))
+					continue
+				}
+				t.Logf("preferred=%s actual=%s fallback=%t id=%s media=%d", pref, provider, pref != provider, tw.ID, len(tw.Media))
+				if tw.ID != link.StatusID || strings.TrimSpace(render.FormatTweet(tw, render.Options{MediaMode: model.MediaModeFull}).PlainText) == "" {
+					t.Errorf("unexpected status for %s", pref)
+				}
 			}
 		})
 	}

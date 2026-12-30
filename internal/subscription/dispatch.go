@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/delivery"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/store"
 )
@@ -12,18 +13,6 @@ import (
 func (r *checkRun) dispatch(ctx context.Context) error {
 	s, snap, group, report, log := r.service, r.view, r.group, r.report, r.log
 	prepared, groupKey := r.prepared, group.Key()
-	// Stage 4: 多目标共用媒体先预上传一次复用 MediaRef，再逐目标投递（prepared -> sending -> terminal）+ 跨源补写 + 水位推进。
-	if len(group.PushTargets) > 1 && len(prepared) > 0 {
-		batch := make([]delivery.Item, len(prepared))
-		for i, p := range prepared {
-			batch[i] = p.item
-		}
-		batch = delivery.PreuploadItems(ctx, s.Transport, batch)
-		for i := range prepared {
-			prepared[i].item = batch[i]
-		}
-	}
-
 	// 预先加载本组全部目标的黑名单。
 	blacklists := make(map[string]map[string]struct{}, len(group.PushTargets))
 	for _, target := range group.PushTargets {
@@ -64,7 +53,7 @@ func (r *checkRun) dispatch(ctx context.Context) error {
 			return err
 		} else if paused {
 			report.Paused = true
-			log.InfoContext(ctx, "推送已暂停，停止向剩余目标投递")
+			log.InfoContext(ctx, logtext.Prefix(ctx)+"已暂停，停止向剩余目标投递")
 			return nil
 		}
 		bl := blacklists[target]
@@ -74,13 +63,13 @@ func (r *checkRun) dispatch(ctx context.Context) error {
 		for pi, p := range prepared {
 			id := p.cand.tweet.ID
 			if completedTargets[id][target] {
-				log.DebugContext(ctx, "目标已有投递终态，跳过重复发送", "target", target, "status_id", id)
+				log.DebugContext(ctx, logtext.Prefix(ctx)+"推文 "+id+" 目标已有投递终态，跳过重复发送", "target", target, "status_id", id)
 				continue
 			}
 			// 目标作者黑名单命中：仅标记该目标为 skipped，不影响其他目标。
 			if _, blocked := bl[p.cand.tweet.EffectiveAuthor()]; blocked {
 				report.Skipped++
-				log.DebugContext(ctx, "命中目标作者黑名单，跳过投递", "target", target, "status_id", id)
+				log.DebugContext(ctx, logtext.Prefix(ctx)+"推文 "+id+" 命中目标作者黑名单，跳过投递", "target", target, "status_id", id)
 				if err := s.Store.SetDeliveryState(ctx, groupKey, id, target, string(model.DeliverySkipped), "", "target_blacklist"); err != nil {
 					return err
 				}
@@ -99,12 +88,20 @@ func (r *checkRun) dispatch(ctx context.Context) error {
 
 		outcomes := s.Delivery.Deliver(ctx, s.Transport, target, toSend, delivery.Options{
 			MergeThreshold: snap.Delivery.MergeTweetThreshold,
+			ItemInterval:   snap.Delivery.ScheduledSendInterval,
 			TrackAttempt: func(ids []string, sending bool) error {
 				return s.Store.MarkSending(ctx, groupKey, target, ids, sending)
 			},
 		})
 
+		// 每个目标每种异常只在列表提示一次，逐条回执仍可在 DEBUG 中排查。
+		warned := make(map[model.DeliveryStatus]bool)
 		for k, out := range outcomes {
+			write := log.DebugContext
+			if out.Status != model.DeliveryAccepted && out.Status != model.DeliverySkipped && !warned[out.Status] {
+				write = log.WarnContext
+				warned[out.Status] = true
+			}
 			p := prepared[toSendIdx[k]]
 			id := p.cand.tweet.ID
 			if !out.Status.Terminal() {
@@ -112,7 +109,7 @@ func (r *checkRun) dispatch(ctx context.Context) error {
 					return out.Err
 				}
 				report.Pending++
-				log.WarnContext(ctx, "尚未提交推文，保留进度", "target", target, "status_id", id)
+				write(ctx, logtext.Prefix(ctx)+"推文 "+id+" 尚未提交，保留进度", "target", target, "status_id", id)
 				continue
 			}
 			errText := snap.SanitizeErr(out.Err)
@@ -143,11 +140,7 @@ func (r *checkRun) dispatch(ctx context.Context) error {
 			}
 			// 结果未知也属于自动投递终态，避免重复发送。
 			completedTargets[id][target] = true
-			if out.Status == model.DeliveryAccepted || out.Status == model.DeliverySkipped {
-				log.DebugContext(ctx, "订阅推文投递结果", "target", target, "status_id", id, "status", out.Status)
-			} else {
-				log.WarnContext(ctx, "订阅推文未完整送达", "target", target, "status_id", id, "status", out.Status, "error", errText)
-			}
+			write(ctx, logtext.Prefix(ctx)+"推文 "+id+" "+logtext.Status(out.Status)+logtext.Cause(out.Err), "target", target, "status_id", id, "status", out.Status, "error", errText)
 		}
 	}
 

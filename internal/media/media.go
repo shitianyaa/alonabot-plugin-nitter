@@ -89,6 +89,7 @@ func (d *Downloader) PrepareTweet(ctx context.Context, tweet model.Tweet, opts P
 			continue
 		}
 		urls := orderedDownloadURLs(item, opts.Quality)
+		var itemErr error
 		var got *Downloaded
 		for _, candidateURL := range urls {
 			fromInstance := item.FromInstance && candidateURL == item.URL
@@ -97,19 +98,16 @@ func (d *Downloader) PrepareTweet(ctx context.Context, tweet model.Tweet, opts P
 				got = &dl
 				break
 			}
-			if firstErr == nil {
-				firstErr = err
-			}
+			itemErr = err
 		}
 		if got != nil {
 			files = append(files, *got)
+		} else if firstErr == nil {
+			firstErr = itemErr
 		}
 	}
 
-	if len(files) == 0 && firstErr != nil {
-		return nil, cleanup, firstErr
-	}
-	return files, cleanup, nil
+	return files, cleanup, firstErr
 }
 
 func selectCandidates(items []model.MediaItem, opts PrepareOptions) []model.MediaItem {

@@ -27,6 +27,7 @@ import (
 )
 
 type recordTransport struct {
+	failUpload     bool
 	partialTarget  string
 	forwardUnknown bool
 	mu             sync.Mutex
@@ -76,6 +77,9 @@ func (r *recordTransport) MessageFormats(_ context.Context, _ string) (*message.
 }
 
 func (r *recordTransport) Upload(_ context.Context, path, _ string) (*message.MediaRef, error) {
+	if r.failUpload {
+		return nil, fmt.Errorf("upload interrupted")
+	}
 	return &message.MediaRef{Token: filepath.Base(path)}, nil
 }
 
@@ -141,6 +145,10 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 		rssByEP = map[string]string{}
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pic/media/good.jpg" {
+			_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xe0, 0, 0})
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/pic/media/fail") {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -181,7 +189,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	}
 	rt := runenv.View{
 		Snapshot: config.Snapshot{
-			Fetch: config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}, HTMLMaxPages: 1},
+			Fetch: config.FetchConfig{Backend: "nitter", Instances: []string{srv.URL}},
 			Media: config.MediaConfig{SendImages: true, SendVideos: false, Quality: "high", MaxSizeBytes: 5 << 20},
 		},
 		Sanitizer:  san,
@@ -219,11 +227,12 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	if msg != "" || len(manual.PushTargets) != 1 || manual.PushTargets[0] != group.PushTargets[1] {
 		t.Fatalf("manual targets: %v %s", manual.PushTargets, msg)
 	}
-	rep1, err := svc.RunGroupCheck(ctx, rt, manual, CheckOptions{Manual: true, Reason: "baseline"})
+	group.NotifyNoUpdates = true
+	rep1, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Reason: "interval"})
 	if err != nil {
 		t.Fatalf("baseline check failed: %v", err)
 	}
-	if rep1.Initialized != 2 || rep1.Delivered != 0 {
+	if rep1.Initialized != 2 || rep1.Delivered != 0 || rep1.NoUpdates {
 		t.Fatalf("expected 2 initialized and 0 delivered, got %+v", rep1)
 	}
 	if tr.count("onebot:inst:group:100") != 0 || tr.count("telegram:inst:group:200") != 0 {
@@ -255,7 +264,6 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	}
 
 	// 3) 再次检查同一批内容，不应重复投递。
-	group.NotifyNoUpdates = true
 	rep3, err := svc.RunGroupCheck(ctx, rt, group, CheckOptions{Manual: true, Reason: "repeat"})
 	if err != nil {
 		t.Fatalf("repeat check failed: %v", err)
@@ -287,7 +295,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 		t.Fatalf("expected max_tweets_per_check=2 to cap at 2, got %+v", rep4)
 	}
 	tr.partialTarget = ""
-	if rep4.Delivered != 2 || rep4.Partial != 2 || !strings.Contains(rep4.FormatSummary(), "部分成功 2 条次") {
+	if rep4.Delivered != 2 || rep4.LimitSkipped != 1 || rep4.Partial != 2 || !strings.Contains(rep4.FormatSummary(), "部分成功 2 条次") {
 		t.Fatalf("expected separate complete and partial deliveries: %+v", rep4)
 	}
 	var overflowState string
@@ -392,6 +400,30 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 		if !rep4th.NoUpdates {
 			t.Fatalf("exhausted media tweet must not retry on 4th check, got %+v", rep4th)
 		}
+		mu.Lock()
+		rssByEP["/imguser/media/rss"] = buildRSS([]struct{ creator, id, title, imgURL string }{
+			{"imguser", "5002", "photo", srv.URL + "/pic/media/good.jpg"},
+			{"imguser", "5001", "previous", ""},
+		})
+		mu.Unlock()
+		tr.failUpload = true
+		if r, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{}); err != nil || r.Pending != 1 || r.Skipped != 0 {
+			t.Fatalf("upload failure must retain progress: %+v %v", r, err)
+		}
+		tr.failUpload = false
+		mu.Lock()
+		saved := rssByEP["/imguser/media/rss"]
+		delete(rssByEP, "/imguser/media/rss")
+		mu.Unlock()
+		if r, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{}); err != nil || r.FailedSources != 1 || r.NoUpdates {
+			t.Fatalf("source outage: %+v %v", r, err)
+		}
+		mu.Lock()
+		rssByEP["/imguser/media/rss"] = saved
+		mu.Unlock()
+		if r, err := svc.RunGroupCheck(ctx, rt, mediaGroup, CheckOptions{}); err != nil || r.Delivered != 1 {
+			t.Fatalf("upload did not recover: %+v %v", r, err)
+		}
 	})
 }
 
@@ -495,6 +527,24 @@ func TestRecoverInterruptedDeliveries(t *testing.T) {
 		sent, err := st.LoadTerminalTargets(ctx, key, "4002")
 		if err != nil || sent[target] != model.DeliveryUnknown {
 			t.Fatalf("%s: uncertain delivery: %v %v", stage, sent, err)
+		}
+	}
+}
+
+func TestNextCheckBeijing(t *testing.T) {
+	at := time.Date(2026, 12, 30, 12, 41, 34, 0, time.UTC)
+	for _, tc := range []struct {
+		interval int
+		daily    []string
+		want     string
+	}{
+		{30, nil, "2026-12-30T21:00:00+08:00"},
+		{30, []string{"20:50", "20:40"}, "2026-12-30T20:50:00+08:00"},
+		{0, []string{"08:00"}, "2026-12-31T08:00:00+08:00"},
+	} {
+		next := nextCheck(model.Group{CheckIntervalMinutes: tc.interval, DailyCheckTimes: tc.daily}, at)
+		if got := next.Format(time.RFC3339); got != tc.want {
+			t.Errorf("next check: got %s want %s", got, tc.want)
 		}
 	}
 }

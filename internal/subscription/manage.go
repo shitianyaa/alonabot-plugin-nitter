@@ -3,10 +3,12 @@ package subscription
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/config"
+	"github.com/shitianyaa/alonabot-plugin-nitter/internal/logtext"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/store"
 )
@@ -57,6 +59,7 @@ func (s *Service) Pause(ctx context.Context, snap config.Snapshot, groupQuery st
 		if err := s.Store.Pause(ctx, store.PauseScopeAll); err != nil {
 			return "", err
 		}
+		slog.InfoContext(ctx, "全部订阅分组已暂停", "scope", "all")
 		return "已暂停全部推文订阅推送。", nil
 	}
 	g, ok := findGroupByQuery(snap.Groups, q)
@@ -66,6 +69,7 @@ func (s *Service) Pause(ctx context.Context, snap config.Snapshot, groupQuery st
 	if err := s.Store.Pause(ctx, g.Key()); err != nil {
 		return "", err
 	}
+	slog.InfoContext(ctx, logtext.Group(g.DisplayName())+"已暂停", "group", g.DisplayName(), "group_id", g.Key())
 	return fmt.Sprintf("已暂停分组「%s」的订阅推送。", g.DisplayName()), nil
 }
 
@@ -78,6 +82,7 @@ func (s *Service) Resume(ctx context.Context, snap config.Snapshot, groupQuery s
 		if err := s.Store.Resume(ctx, store.PauseScopeAll); err != nil {
 			return "", err
 		}
+		slog.InfoContext(ctx, "全部订阅分组已恢复", "scope", "all")
 		return "已恢复全部推文订阅推送，原先暂停的分组下次检查将自动重建基线（不补发积压历史）。", nil
 	}
 	g, ok := findGroupByQuery(snap.Groups, q)
@@ -97,6 +102,7 @@ func (s *Service) Resume(ctx context.Context, snap config.Snapshot, groupQuery s
 	if err := s.Store.Resume(ctx, g.Key()); err != nil {
 		return "", err
 	}
+	slog.InfoContext(ctx, logtext.Group(g.DisplayName())+"已恢复", "group", g.DisplayName(), "group_id", g.Key())
 	return fmt.Sprintf("已恢复分组「%s」的订阅推送，下次检查将自动重建基线。", g.DisplayName()), nil
 }
 
@@ -109,6 +115,7 @@ func (s *Service) ClearProgress(ctx context.Context, snap config.Snapshot, group
 		if err := s.Store.ClearProgress(ctx, ""); err != nil {
 			return "", err
 		}
+		slog.InfoContext(ctx, "全部订阅分组已重置进度", "scope", "all")
 		return "已重置全部分组的推送进度与水位，下次检查将重新建立基线。", nil
 	}
 	g, ok := findGroupByQuery(snap.Groups, q)
@@ -118,11 +125,12 @@ func (s *Service) ClearProgress(ctx context.Context, snap config.Snapshot, group
 	if err := s.Store.ClearProgress(ctx, g.Key()); err != nil {
 		return "", err
 	}
+	slog.InfoContext(ctx, logtext.Group(g.DisplayName())+"已重置进度", "group", g.DisplayName(), "group_id", g.Key())
 	return fmt.Sprintf("已重置分组「%s」的推送进度与水位，下次检查将重新建立基线。", g.DisplayName()), nil
 }
 
 // ImportBloggers 批量导入博主到指定博主分组，并通过 AlonaBot v0.8.0 UpdateConfig 热写回配置。
-func (s *Service) ImportBloggers(snap config.Snapshot, rawUsers []string, groupQuery string) (string, error) {
+func (s *Service) ImportBloggers(ctx context.Context, snap config.Snapshot, rawUsers []string, groupQuery string) (string, error) {
 	var parsed []string
 	var invalid []string
 	seen := make(map[string]struct{})
@@ -180,6 +188,7 @@ func (s *Service) ImportBloggers(snap config.Snapshot, rawUsers []string, groupQ
 		return "", fmt.Errorf("写回配置失败: %w", err)
 	}
 
+	slog.InfoContext(ctx, fmt.Sprintf("%s导入 %d 位博主，重复 %d 位，无效 %d 项", logtext.Group(target.DisplayName()), len(added), len(existed), len(invalid)), "group_id", target.Key(), "added", len(added), "duplicates", len(existed), "invalid", len(invalid))
 	msg := fmt.Sprintf("已向博主分组「%s」导入 %d 位博主：%s", target.DisplayName(), len(added), strings.Join(added, ", "))
 	if len(existed) > 0 {
 		msg += fmt.Sprintf("\n已跳过重复：%s", strings.Join(existed, ", "))
@@ -234,6 +243,7 @@ func (s *Service) BlacklistAdd(ctx context.Context, targetSID string, rawAuthors
 	if len(added) == 0 {
 		return "未新增黑名单作者（可能格式无效或已在名单中）。", nil
 	}
+	slog.InfoContext(ctx, fmt.Sprintf("目标会话黑名单新增 %d 位作者", len(added)), "count", len(added))
 	return fmt.Sprintf("已将 %d 位作者加入黑名单：%s", len(added), strings.Join(added, ", ")), nil
 }
 
@@ -246,6 +256,7 @@ func (s *Service) BlacklistRemove(ctx context.Context, targetSID string, rawAuth
 	if len(removed) == 0 {
 		return "未找到需要移除的黑名单作者。", nil
 	}
+	slog.InfoContext(ctx, fmt.Sprintf("目标会话黑名单移除 %d 位作者", len(removed)), "count", len(removed))
 	return fmt.Sprintf("已从黑名单移除 %d 位作者：%s", len(removed), strings.Join(removed, ", ")), nil
 }
 
