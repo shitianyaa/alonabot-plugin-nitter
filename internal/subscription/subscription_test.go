@@ -44,8 +44,9 @@ func (f *fakeRuntime) SanitizeErr(err error) string {
 }
 
 type recordTransport struct {
-	mu    sync.Mutex
-	sends map[string][]string // targetSID -> rendered texts
+	partialTarget string
+	mu            sync.Mutex
+	sends         map[string][]string // targetSID -> rendered texts
 }
 
 func newRecordTransport() *recordTransport {
@@ -65,6 +66,11 @@ func (r *recordTransport) Send(_ context.Context, sid string, content message.Co
 		text = fmt.Sprint(v)
 	}
 	r.sends[sid] = append(r.sends[sid], text)
+	if sid == r.partialTarget {
+		return &message.SendResult{Status: message.SendPartial, PartResults: []message.PartResult{
+			{Status: message.PartAccepted}, {Status: message.PartRejected},
+		}}, nil
+	}
 	return &message.SendResult{Status: message.SendAccepted}, nil
 }
 
@@ -243,7 +249,7 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental check failed: %v", err)
 	}
-	if rep2.NewTweets != 1 || rep2.Delivered != 1 {
+	if rep2.NewTweets != 1 || rep2.Delivered != 1 || rep2.Skipped != 1 {
 		t.Fatalf("expected 1 new tweet delivered to 1 target, got %+v", rep2)
 	}
 	if tr.count("onebot:inst:group:100") != 0 || tr.count("telegram:inst:group:200") != 1 {
@@ -271,12 +277,17 @@ func TestSubscriptionPipelineInvariants(t *testing.T) {
 	})
 	mu.Unlock()
 
+	tr.partialTarget = group.PushTargets[0]
 	rep4, err := svc.RunGroupCheck(ctx, rt.snap, group, CheckOptions{Manual: true, Reason: "overflow"})
 	if err != nil {
 		t.Fatalf("overflow check failed: %v", err)
 	}
 	if rep4.NewTweets != 2 {
 		t.Fatalf("expected max_tweets_per_check=2 to cap at 2, got %+v", rep4)
+	}
+	tr.partialTarget = ""
+	if rep4.Delivered != 2 || rep4.Partial != 2 || !strings.Contains(rep4.FormatSummary(), "部分成功 2 条次") {
+		t.Fatalf("expected separate complete and partial deliveries: %+v", rep4)
 	}
 	var overflowState string
 	if err := rawDB.QueryRow(`SELECT state FROM schedule_tweets WHERE group_key = ? AND status_id = '2001'`, group.Key()).Scan(&overflowState); err != nil {

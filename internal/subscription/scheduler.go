@@ -72,14 +72,16 @@ func (s *Service) RegisterTask(p *sdk.Plugin) {
 		snap := s.Runtime.Snapshot()
 		group, ok := findGroupByKey(snap.Groups, args.GroupKey)
 		if !ok || !group.Enabled {
+			slog.DebugContext(c, "分组不存在或已停用，跳过定时检查", "group_id", args.GroupKey, "reason", args.Reason)
 			return nil
 		}
 		paused, err := s.Store.IsPaused(c, group.Key())
 		if err != nil {
+			slog.WarnContext(c, "读取分组暂停状态失败", "group", group.DisplayName(), "group_id", args.GroupKey, "error", s.Runtime.SanitizeErr(err))
 			return err
 		}
 		if paused {
-			slog.DebugContext(c, "定时分组检查已跳过（当前处于暂停状态）", "group", group.DisplayName(), "reason", args.Reason)
+			slog.DebugContext(c, "定时分组检查已跳过（当前处于暂停状态）", "group", group.DisplayName(), "group_id", args.GroupKey, "reason", args.Reason)
 			return nil
 		}
 		_, err = s.RunGroupCheck(c, snap, group, CheckOptions{
@@ -157,8 +159,33 @@ func (s *Service) SyncTasks(ctx context.Context, groups []model.Group) error {
 		}
 	}
 	slog.InfoContext(ctx, "定时订阅任务同步完成",
-		"enabled_groups", enabledGroups, "scheduled_tasks", scheduled, "cancelled_tasks", cancelled)
+		"enabled_groups", enabledGroups, "scheduled_tasks", scheduled, "cancelled_tasks", cancelled,
+		"registration_failures", len(desired)-scheduled)
+	if scheduled > 0 {
+		s.logSchedule(ctx, groups)
+	}
 	return nil
+}
+
+// 仅在任务同步后查询一次，以 Core 返回的调度时间为准。
+func (s *Service) logSchedule(ctx context.Context, groups []model.Group) {
+	instances, err := checkGroupTask.List(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "读取订阅任务下次执行时间失败", "error", s.Runtime.SanitizeErr(err))
+		return
+	}
+	for _, inst := range instances {
+		group, ok := findGroupByKey(groups, inst.Args.GroupKey)
+		if !ok || !group.Enabled {
+			continue
+		}
+		log := slog.With("group", group.DisplayName(), "group_id", group.Key(), "reason", inst.Args.Reason, "key", inst.Key)
+		if inst.NextAt == nil {
+			log.InfoContext(ctx, "订阅任务已注册，Core 暂未提供下次触发时间")
+			continue
+		}
+		log.InfoContext(ctx, "订阅任务下次触发时间", "next_at", inst.NextAt.In(time.FixedZone("CST", 8*60*60)).Format(time.RFC3339))
+	}
 }
 
 func (s *Service) lockForGroup(groupKey string) *sync.Mutex {

@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -32,7 +33,11 @@ type CheckReport struct {
 	Initialized   int
 	Rebuilt       int
 	NewTweets     int
-	Delivered     int
+	Delivered     int // 仅统计平台完整接受的条次。
+	Partial       int
+	Failed        int
+	Unknown       int
+	Skipped       int
 	FailedSources int
 	NoUpdates     bool
 }
@@ -51,6 +56,18 @@ func (r CheckReport) FormatSummary() string {
 	}
 	if r.NewTweets > 0 {
 		parts = append(parts, fmt.Sprintf("发现新推文 %d 条，成功投递 %d 条次", r.NewTweets, r.Delivered))
+		if r.Partial > 0 {
+			parts = append(parts, fmt.Sprintf("部分成功 %d 条次", r.Partial))
+		}
+		if r.Failed > 0 {
+			parts = append(parts, fmt.Sprintf("投递失败 %d 条次", r.Failed))
+		}
+		if r.Unknown > 0 {
+			parts = append(parts, fmt.Sprintf("投递结果未知 %d 条次", r.Unknown))
+		}
+		if r.Skipped > 0 {
+			parts = append(parts, fmt.Sprintf("跳过投递 %d 条次", r.Skipped))
+		}
 	} else if r.Initialized == 0 && r.Rebuilt == 0 {
 		parts = append(parts, "暂无新推文")
 	}
@@ -68,41 +85,44 @@ type selectedCandidate struct {
 
 // RunGroupCheck 按四阶段流水线执行单组检查：抓取 -> 候选与基线 -> 准备 -> 逐目标投递与水位推进。
 func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group model.Group, opts CheckOptions) (report CheckReport, err error) {
-	start := time.Now()
 	report = CheckReport{GroupName: group.DisplayName()}
+	groupKey := group.Key()
+	log := slog.With("group", report.GroupName, "group_id", groupKey, "reason", opts.Reason)
 	sources := group.Sources()
 	if len(sources) == 0 || len(group.PushTargets) == 0 {
+		log.WarnContext(ctx, "缺少订阅源或推送目标，跳过分组检查", "sources", len(sources), "targets", len(group.PushTargets))
 		report.NoUpdates = true
 		return report, nil
 	}
-	defer func() {
-		if report.SkippedBusy {
-			slog.DebugContext(ctx, "分组正在检查中，已跳过重复触发", "group", group.DisplayName(), "reason", opts.Reason)
-			return
-		}
-		if err != nil {
-			slog.WarnContext(ctx, "分组订阅检查异常终止",
-				"group", group.DisplayName(), "reason", opts.Reason,
-				"elapsed_ms", time.Since(start).Milliseconds(), "error", s.Runtime.SanitizeErr(err))
-			return
-		}
-		slog.InfoContext(ctx, "分组订阅检查完成",
-			"group", group.DisplayName(), "reason", opts.Reason, "sources", len(sources),
-			"initialized", report.Initialized, "rebuilt", report.Rebuilt,
-			"new_tweets", report.NewTweets, "delivered", report.Delivered,
-			"failed_sources", report.FailedSources, "elapsed_ms", time.Since(start).Milliseconds())
-	}()
 
-	mu := s.lockForGroup(group.Key())
+	mu := s.lockForGroup(groupKey)
 	if opts.Manual {
 		mu.Lock()
 	} else if !mu.TryLock() {
+		log.DebugContext(ctx, "分组正在检查中，已跳过重复触发")
 		report.SkippedBusy = true
 		return report, nil
 	}
 	defer mu.Unlock()
 
-	groupKey := group.Key()
+	start := time.Now()
+	log.InfoContext(ctx, "分组订阅检查开始", "sources", len(sources), "targets", len(group.PushTargets))
+	defer func() {
+		if cause := errors.Join(err, ctx.Err()); cause != nil {
+			log.WarnContext(ctx, "分组订阅检查异常终止",
+				"elapsed_ms", time.Since(start).Milliseconds(), "error", s.Runtime.SanitizeErr(cause))
+			return
+		}
+		log.InfoContext(ctx, "分组订阅检查完成", "sources", len(sources),
+			"initialized", report.Initialized, "rebuilt", report.Rebuilt,
+			"new_tweets", report.NewTweets, "delivered", report.Delivered, "partial", report.Partial,
+			"failed", report.Failed, "unknown", report.Unknown, "skipped", report.Skipped,
+			"failed_sources", report.FailedSources, "elapsed_ms", time.Since(start).Milliseconds())
+	}()
+
+	skipTweet := func(source, id, reason string) {
+		log.DebugContext(ctx, "订阅推文已过滤", "source", source, "status_id", id, "filter", reason)
+	}
 
 	// Stage 0: 读取各来源当前水位、seen 与恢复标记。
 	watermarks := make(map[string]store.Watermark, len(sources))
@@ -157,13 +177,11 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 		scan := scans[srcKey]
 		if scan.Status == model.FetchFailed {
 			report.FailedSources++
-			slog.WarnContext(ctx, "订阅来源抓取失败",
-				"group", group.DisplayName(), "source", srcKey, "attempts", scan.Attempts,
+			log.WarnContext(ctx, "订阅来源抓取失败", "source", srcKey, "attempts", scan.Attempts,
 				"error", s.Runtime.SanitizeErr(scan.Err))
 			continue
 		}
-		slog.DebugContext(ctx, "订阅来源抓取完成",
-			"group", group.DisplayName(), "source", srcKey, "status", scan.Status,
+		log.DebugContext(ctx, "订阅来源抓取完成", "source", srcKey, "status", scan.Status,
 			"tweets", len(scan.Tweets), "scanned", len(scan.ScannedIDs), "attempts", scan.Attempts)
 		wm := watermarks[srcKey]
 		st := sourceStates[srcKey]
@@ -180,6 +198,7 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 			if err := s.Store.SaveWatermark(ctx, groupKey, srcKey, true, scan.TopAnchorIDs); err != nil {
 				return report, err
 			}
+			log.DebugContext(ctx, "订阅来源已建立基线", "source", srcKey, "recovery", st.PendingRecovery, "scanned", len(scan.ScannedIDs))
 			if st.PendingRecovery {
 				report.Rebuilt++
 			} else {
@@ -193,6 +212,7 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 		var fresh []model.Tweet
 		for _, tw := range scan.Tweets {
 			if _, ok := seen[tw.ID]; ok {
+				skipTweet(srcKey, tw.ID, "seen")
 				continue
 			}
 			handled, err := s.Store.IsHandledInGroup(ctx, groupKey, tw.ID)
@@ -200,10 +220,12 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 				return report, err
 			}
 			if handled {
+				skipTweet(srcKey, tw.ID, "handled")
 				_ = s.Store.MarkSeen(ctx, groupKey, srcKey, []string{tw.ID}, true)
 				continue
 			}
 			if group.Type == model.GroupBlogger && group.FilterSensitive && tw.Sensitive {
+				skipTweet(srcKey, tw.ID, "sensitive")
 				_ = s.Store.MarkTweetState(ctx, groupKey, srcKey, tw.ID, "sensitive_filtered")
 				_ = s.Store.MarkSeen(ctx, groupKey, srcKey, []string{tw.ID}, true)
 				continue
@@ -224,6 +246,7 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 		model.SortTweetsNewestFirst(fresh)
 		for _, tw := range fresh {
 			if idx, dup := byStatusID[tw.ID]; dup {
+				skipTweet(srcKey, tw.ID, "cross_source")
 				allCandidates[idx].otherSources = append(allCandidates[idx].otherSources, srcKey)
 				continue
 			}
@@ -238,6 +261,7 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 		overflow := allCandidates[group.MaxTweetsPerCheck:]
 		allCandidates = allCandidates[:group.MaxTweetsPerCheck]
 		for _, c := range overflow {
+			skipTweet(c.ownerSource, c.tweet.ID, "limit")
 			_ = s.Store.MarkTweetState(ctx, groupKey, c.ownerSource, c.tweet.ID, "limit_skipped")
 			_ = s.Store.MarkSeen(ctx, groupKey, c.ownerSource, []string{c.tweet.ID}, true)
 			for _, other := range c.otherSources {
@@ -328,8 +352,7 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 			if dlErr != nil {
 				attempts, _ := s.Store.IncrementPrepareAttempt(ctx, groupKey, cand.ownerSource, cand.tweet.ID)
 				if attempts >= store.MaxPrepareAttempt {
-					slog.WarnContext(ctx, "纯媒体推文准备连续失败已耗尽重试次数",
-						"group", group.DisplayName(), "source", cand.ownerSource, "status_id", cand.tweet.ID,
+					log.WarnContext(ctx, "纯媒体推文准备连续失败已耗尽重试次数", "source", cand.ownerSource, "status_id", cand.tweet.ID,
 						"attempts", attempts, "error", s.Runtime.SanitizeErr(dlErr))
 					for _, target := range group.PushTargets {
 						_ = s.Store.RecordPushHistory(ctx, store.DeliveryRecord{
@@ -344,16 +367,22 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 					}
 					_ = s.Store.MarkSeen(ctx, groupKey, cand.ownerSource, []string{cand.tweet.ID}, true)
 				} else {
+					log.WarnContext(ctx, "订阅媒体准备失败，下轮重试", "source", cand.ownerSource,
+						"status_id", cand.tweet.ID, "attempts", attempts, "error", s.Runtime.SanitizeErr(dlErr))
 					// 第 1、2 次准备失败不写 handled seen，并阻止推进该来源水位以便下轮重试。
 					blockedWatermark[cand.ownerSource] = true
 				}
 				continue
 			}
+			skipTweet(cand.ownerSource, cand.tweet.ID, "media_policy")
 			_ = s.Store.MarkTweetState(ctx, groupKey, cand.ownerSource, cand.tweet.ID, "media_policy_skipped")
 			_ = s.Store.MarkSeen(ctx, groupKey, cand.ownerSource, []string{cand.tweet.ID}, true)
 			continue
 		}
 
+		if dlErr != nil {
+			log.WarnContext(ctx, "订阅媒体下载失败，继续投递文本", "status_id", cand.tweet.ID, "error", s.Runtime.SanitizeErr(dlErr))
+		}
 		rendered := render.FormatTweet(cand.tweet, render.Options{
 			MediaMode:                  group.MediaMode,
 			OmitStatusURL:              group.OmitStatusURL,
@@ -419,10 +448,13 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 		for pi, p := range prepared {
 			id := p.cand.tweet.ID
 			if completedTargets[id][target] {
+				log.DebugContext(ctx, "目标已有投递终态，跳过重复发送", "target", target, "status_id", id)
 				continue
 			}
 			// 目标作者黑名单命中：仅标记该目标为 skipped，不影响其他目标。
 			if _, blocked := bl[p.cand.tweet.EffectiveAuthor()]; blocked {
+				report.Skipped++
+				log.DebugContext(ctx, "命中目标作者黑名单，跳过投递", "target", target, "status_id", id)
 				_ = s.Store.SetDeliveryState(ctx, groupKey, id, target, string(model.DeliverySkipped), "", "target_blacklist")
 				completedTargets[id][target] = true
 				continue
@@ -461,18 +493,26 @@ func (s *Service) RunGroupCheck(ctx context.Context, snap config.Snapshot, group
 				DeliveryStatus: out.Status,
 				DeliveryError:  errText,
 			})
-			if out.Status == model.DeliveryAccepted || out.Status == model.DeliveryPartial {
+			switch out.Status {
+			case model.DeliveryAccepted:
 				report.Delivered++
-			} else if out.Status == model.DeliveryRejected || out.Status == model.DeliveryUnknown || out.Status == model.DeliveryFailed {
-				slog.WarnContext(ctx, "订阅推文投递未成功",
-					"group", group.DisplayName(), "target", target, "status_id", id,
-					"status", out.Status, "error", errText)
+			case model.DeliveryPartial:
+				report.Partial++
+			case model.DeliveryRejected, model.DeliveryFailed:
+				report.Failed++
+			case model.DeliveryUnknown:
+				report.Unknown++
+			case model.DeliverySkipped:
+				report.Skipped++
+			default:
+				continue
 			}
-			// 成功、明确拒收/失败、待核实或跳过都结束自动重试，防止重复骚扰。
-			if out.Status == model.DeliveryAccepted || out.Status == model.DeliveryPartial ||
-				out.Status == model.DeliveryRejected || out.Status == model.DeliveryUnknown ||
-				out.Status == model.DeliverySkipped {
-				completedTargets[id][target] = true
+			// 结果未知也属于自动投递终态，避免重复发送。
+			completedTargets[id][target] = true
+			if out.Status == model.DeliveryAccepted || out.Status == model.DeliverySkipped {
+				log.DebugContext(ctx, "订阅推文投递结果", "target", target, "status_id", id, "status", out.Status)
+			} else {
+				log.WarnContext(ctx, "订阅推文未完整送达", "target", target, "status_id", id, "status", out.Status, "error", errText)
 			}
 		}
 	}

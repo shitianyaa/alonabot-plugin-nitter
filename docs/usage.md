@@ -103,6 +103,13 @@
 | `media_mode` | `full` | 推送内容样式：`full`（完整图文）、`media_author`（仅媒体+作者与链接）、`media_only`（纯媒体无正文，仅发送含媒体推文） |
 | `translate_enabled` | `false` | 是否对该分组推送的新推文启用 AI 翻译 |
 
+## 排查定时订阅
+
+- 在 INFO 日志按 `group_id` 查找分组。任务同步后，`next_at` 显示 Core 返回的下次触发时间（UTC+8）。暂停的分组即使被触发也会跳过检查。
+- 「分组订阅检查开始」和「分组订阅检查完成」记录每轮执行。`reason` 区分间隔（`interval`）、每日定点（`daily:HH:MM`）和手动（`manual_command`）。
+- `new_tweets` 是本轮入选推文数。每条推文对每个目标分别计数，`delivered` 仅包括平台完整接受的条次，`partial`、`failed`、`unknown` 和 `skipped` 分别表示部分成功、失败、结果未知和跳过投递。结果未知时不会自动重发。
+- WARN 记录抓取、媒体准备和投递异常。DEBUG 可按 `status_id` 查看已读、跨源重复、超出上限、媒体策略和目标黑名单等跳过原因。
+
 ## 平台投递行为
 
 插件不绑定特定 Adapter 名称，而是按 Core 返回的会话能力（`send.MessageFormats`）自动适配：

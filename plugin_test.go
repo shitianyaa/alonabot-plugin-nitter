@@ -123,10 +123,11 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 		"enabled":                true,
 		"watch_users":            []string{"nasa"},
 		"push_targets":           []string{groupSID},
-		"check_interval_minutes": 0,
+		"check_interval_minutes": 30,
 		"filter_reposts":         true,
 		"media_mode":             "full",
-		"translate_enabled":      false}
+		"translate_enabled":      false,
+	}
 	rows := []any{map[string]any{"blogger": row}}
 	cfg := map[string]any{
 		"fetch": map[string]any{
