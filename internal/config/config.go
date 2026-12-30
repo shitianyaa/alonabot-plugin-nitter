@@ -2,8 +2,6 @@
 package config
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -93,14 +91,13 @@ type DeliveryConfig struct {
 
 // Snapshot 是不可变的完整配置视图，适合通过 atomic.Pointer 并发共享。
 type Snapshot struct {
-	Fetch            FetchConfig
-	Query            QueryConfig
-	Preview          PreviewConfig
-	Media            MediaConfig
-	Translation      TranslationConfig
-	Delivery         DeliveryConfig
-	Groups           []model.Group
-	NeedsGroupIDSync bool // 存在新创建或重复 ID 的分组，需要回写自动分配的稳定 ID
+	Fetch       FetchConfig
+	Query       QueryConfig
+	Preview     PreviewConfig
+	Media       MediaConfig
+	Translation TranslationConfig
+	Delivery    DeliveryConfig
+	Groups      []model.Group
 }
 
 // Read 从 AlonaBot 配置对象读取并校验完整快照。
@@ -125,7 +122,7 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 
-	groups, needsSync, err := readGroups(pushObj.TemplateList("tweet_groups"))
+	groups, err := readGroups(pushObj.TemplateList("tweet_groups"))
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -176,8 +173,7 @@ func Read(cfg sdkconfig.Config) (Snapshot, error) {
 			SendUserInterval:           defaultSendUserInterval,
 			ManualSendInterval:         0,
 		},
-		Groups:           groups,
-		NeedsGroupIDSync: needsSync,
+		Groups: groups,
 	}
 	return snap, nil
 }
@@ -238,47 +234,7 @@ func SaveGroups(p *sdk.Plugin, groups []model.Group) error {
 	return p.UpdateConfig().Set("push.tweet_groups", EncodeGroupsForPatch(groups)).Apply()
 }
 
-// EnsureGroupIDs 为缺失或重复的分组 ID 自动分配稳定短 ID，返回是否发生变更。
-func EnsureGroupIDs(groups []model.Group) ([]model.Group, bool) {
-	seen := make(map[string]struct{}, len(groups))
-	changed := false
-	out := make([]model.Group, len(groups))
-	copy(out, groups)
-
-	for i := range out {
-		id := strings.TrimSpace(out[i].ID)
-		if id != "" {
-			key := strings.ToLower(id)
-			if _, dup := seen[key]; !dup {
-				seen[key] = struct{}{}
-				out[i].ID = id
-				continue
-			}
-		}
-		// 缺失或重复时自动生成唯一稳定短 ID（如 grp_a1b2c3d4）。
-		for {
-			cand := generateGroupID()
-			key := strings.ToLower(cand)
-			if _, dup := seen[key]; !dup {
-				seen[key] = struct{}{}
-				out[i].ID = cand
-				changed = true
-				break
-			}
-		}
-	}
-	return out, changed
-}
-
-func generateGroupID() string {
-	var buf [4]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return "grp_" + hex.EncodeToString(buf[:])
-	}
-	return fmt.Sprintf("grp_%x", time.Now().UnixNano()&0xffffffff)
-}
-
-func readGroups(items []sdkconfig.Template) ([]model.Group, bool, error) {
+func readGroups(items []sdkconfig.Template) ([]model.Group, error) {
 	groups := make([]model.Group, 0, len(items))
 	for i, item := range items {
 		var gType model.GroupType
@@ -288,11 +244,11 @@ func readGroups(items []sdkconfig.Template) ([]model.Group, bool, error) {
 		case string(model.GroupList):
 			gType = model.GroupList
 		default:
-			return nil, false, fmt.Errorf("第 %d 个分组模板类型不支持: %q", i+1, item.Key())
+			return nil, fmt.Errorf("第 %d 个分组模板类型不支持: %q", i+1, item.Key())
 		}
 		name := strings.TrimSpace(item.String("name"))
 		if name == "" {
-			return nil, false, fmt.Errorf("第 %d 个分组缺少分组名称", i+1)
+			return nil, fmt.Errorf("第 %d 个分组缺少分组名称", i+1)
 		}
 		g := model.Group{
 			ID:                         strings.TrimSpace(item.String("id")),
@@ -319,8 +275,7 @@ func readGroups(items []sdkconfig.Template) ([]model.Group, bool, error) {
 		}
 		groups = append(groups, g)
 	}
-	assigned, needsSync := EnsureGroupIDs(groups)
-	return assigned, needsSync, nil
+	return groups, nil
 }
 
 func normalizeInstances(raw []string) ([]string, error) {

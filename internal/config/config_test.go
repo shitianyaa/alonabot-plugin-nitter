@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/shitianyaa/alonabot-plugin-nitter/internal/model"
@@ -70,23 +73,48 @@ func TestEncodeGroupsForPatchAndNormalizers(t *testing.T) {
 	if !slices.Equal(normalizeDailyTimes([]string{"8:5", "08:05", "25:99"}), []string{"08:05"}) {
 		t.Fatalf("unexpected normalized daily times")
 	}
+}
 
-	// 验证自动分配与去重分组 ID。
-	assigned, changed := EnsureGroupIDs([]model.Group{
-		{ID: "grp_keep", Name: "保留"},
-		{ID: "", Name: "新建"},
-		{ID: "grp_keep", Name: "复制"},
-	})
-	if !changed {
-		t.Fatalf("expected EnsureGroupIDs changed=true")
+func TestPrepareGroupIDs(t *testing.T) {
+	raw := json.RawMessage(`{"other":9007199254740993,"push":{"tweet_groups":[
+		{"blogger":{"name":"原组","id":"grp_keep"}},
+		{"list":{"name":"复制","id":"GRP_KEEP"}},
+		{"blogger":{"name":"新组"}},
+		{"blogger":{"name":"新组"}}
+	]}}`)
+	prepare := func(input json.RawMessage) json.RawMessage {
+		t.Helper()
+		output, err := PrepareGroupIDs(t.Context(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return output
 	}
-	if assigned[0].ID != "grp_keep" {
-		t.Fatalf("existing unique ID must be preserved, got %q", assigned[0].ID)
+	got := prepare(raw)
+	if !bytes.Equal(prepare(raw), got) || !bytes.Equal(prepare(got), got) {
+		t.Fatal("repeated config preparation changed group IDs")
 	}
-	if assigned[1].ID == "" || assigned[2].ID == "" || assigned[1].ID == assigned[2].ID || assigned[2].ID == "grp_keep" {
-		t.Fatalf("expected unique auto-assigned IDs, got %+v", assigned)
+	var cfg struct {
+		Other int64
+		Push  struct {
+			Groups []map[string]map[string]string `json:"tweet_groups"`
+		}
 	}
-	if _, changedAgain := EnsureGroupIDs(assigned); changedAgain {
-		t.Fatalf("second EnsureGroupIDs pass should be idempotent")
+	if err := json.Unmarshal(got, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	rows := cfg.Push.Groups
+	if cfg.Other != 9007199254740993 || len(rows) != 4 || rows[0]["blogger"]["id"] != "grp_keep" || rows[1]["list"]["name"] != "复制" {
+		t.Fatalf("existing fields changed: %s", got)
+	}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		for _, fields := range row {
+			id := strings.ToLower(fields["id"])
+			if id == "" || seen[id] {
+				t.Fatalf("missing or duplicate group ID: %s", got)
+			}
+			seen[id] = true
+		}
 	}
 }

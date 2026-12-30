@@ -118,6 +118,16 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 	groupChat := plugintest.Group("g1")
 	groupSID := message.SID(plugintest.InstanceID, message.ChatGroup, "g1", "")
 
+	row := map[string]any{
+		"name":                   "科技组",
+		"enabled":                true,
+		"watch_users":            []string{"nasa"},
+		"push_targets":           []string{groupSID},
+		"check_interval_minutes": 0,
+		"filter_reposts":         true,
+		"media_mode":             "full",
+		"translate_enabled":      false}
+	rows := []any{map[string]any{"blogger": row}}
 	cfg := map[string]any{
 		"fetch": map[string]any{
 			"backend":   "nitter",
@@ -135,23 +145,7 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 			"translate_enabled": true,
 			"translate_model":   "",
 		},
-		"push": map[string]any{
-			"tweet_groups": []any{
-				map[string]any{
-					"blogger": map[string]any{
-						"id":                     "tech",
-						"name":                   "科技组",
-						"enabled":                true,
-						"watch_users":            []string{"nasa"},
-						"push_targets":           []string{groupSID},
-						"check_interval_minutes": 0,
-						"filter_reposts":         true,
-						"media_mode":             "full",
-						"translate_enabled":      false,
-					},
-				},
-			},
-		},
+		"push": map[string]any{"tweet_groups": rows},
 	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
@@ -170,6 +164,29 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 			return llm.Response{Text: "【译文】测试中文翻译"}, nil
 		}).
 		Start()
+
+	// 启动与热更新都应在同一次配置提交中补齐 ID，后续编辑保留该 ID。
+	groupID := func() string {
+		return p.Config().Object("push").TemplateList("tweet_groups")[0].String("id")
+	}
+	if groupID() == "" {
+		t.Fatal("missing group ID after startup")
+	}
+	row["name"] = "新分组"
+	if err := p.UpdateConfig().Set("push.tweet_groups", rows).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	id := groupID()
+	if id == "" {
+		t.Fatal("missing group ID after hot update")
+	}
+	row["id"], row["name"] = id, "科技组"
+	if err := p.UpdateConfig().Set("push.tweet_groups", rows).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if groupID() != id {
+		t.Fatal("renaming a group changed its ID")
+	}
 
 	// 1. /推文帮助（无渲染服务时自动降级纯文本）
 	res := h.Text(groupChat, normal, "/推文帮助")

@@ -5,7 +5,7 @@
 | 位置 | 层级 | 负责什么 |
 | --- | --- | --- |
 | `cmd/alonabot-plugin-nitter/` | 入口 | `sdk.Run(plugin.New())` 进程启动 |
-| `plugin.go` | 装配 | 嵌入清单/Schema/i18n，管理原子运行态（`runtimeHolder`）、SQLite 迁移、自动分组 ID 回写、热重载与生命周期 |
+| `plugin.go` | 装配 | 嵌入清单/Schema/i18n，管理原子运行态（`runtimeHolder`）、SQLite 迁移、通过 `OnConfigLoad` 补齐分组 ID、热重载与生命周期 |
 | `internal/command/` | L4 | 10 条聊天指令注册、参数解析与管理员权限声明（薄入口） |
 | `internal/preview/` | L4 | 基于 Core 原生 `p.Regex` 的推文链接自动解析路由（薄入口） |
 | `internal/query/` | L3 | 手动 `/推文`、`/推图` 与链接自动解析编排、冷却限流与 90 秒防抖 |

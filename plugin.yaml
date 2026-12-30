@@ -2,7 +2,7 @@ id: alonabot-plugin-nitter
 name: Nitter Tweets
 author: shitianyaa
 description: Fetch public X/Twitter posts via FxTwitter, VxTwitter, or self-hosted Nitter/Shitter instances, with link preview, media, translation, and scheduled blogger/list subscriptions.
-version: 0.1.0
+version: 0.1.1
 source: github.com/shitianyaa/alonabot-plugin-nitter
 role: plugin
 sleep_capable: false

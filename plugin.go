@@ -7,9 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/AlonaBot/AlonaBot/sdk"
@@ -147,22 +145,7 @@ func New() *sdk.Plugin {
 	qSvc := query.NewService(rt, delSvc, transGen)
 	subSvc := subscription.NewService(p, rt, st, delSvc, transGen)
 
-	var idSyncMu sync.Mutex
-	persistAutoGroupIDs := func(ctx context.Context, snap config.Snapshot) {
-		if !snap.NeedsGroupIDSync || len(snap.Groups) == 0 {
-			return
-		}
-		groups := slices.Clone(snap.Groups)
-		go func() {
-			idSyncMu.Lock()
-			defer idSyncMu.Unlock()
-			if err := config.SaveGroups(p, groups); err != nil {
-				slog.WarnContext(ctx, "回写自动分配的分组 ID 失败", "error", err)
-			} else {
-				slog.InfoContext(ctx, "已自动分配并保存订阅分组稳定 ID", "groups", len(groups))
-			}
-		}()
-	}
+	p.OnConfigLoad(config.PrepareGroupIDs)
 
 	p.OnStart(func(ctx context.Context) error {
 		if err := rt.apply(p.Config()); err != nil {
@@ -192,7 +175,6 @@ func New() *sdk.Plugin {
 			"preview_enabled", snap.Preview.Enabled,
 		)
 		if rt.activated.Load() {
-			persistAutoGroupIDs(ctx, snap)
 			if err := subSvc.SyncTasks(ctx, snap.Groups); err != nil {
 				slog.WarnContext(ctx, "配置热重载后同步定时任务失败", "error", err)
 			}
@@ -211,7 +193,6 @@ func New() *sdk.Plugin {
 			slog.WarnContext(ctx, "启动恢复中断投递状态失败", "error", err)
 		}
 		snap := rt.Snapshot()
-		persistAutoGroupIDs(ctx, snap)
 		if err := subSvc.SyncTasks(ctx, snap.Groups); err != nil {
 			slog.WarnContext(ctx, "插件激活时同步定时任务失败", "error", err)
 		}
