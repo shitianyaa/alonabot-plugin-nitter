@@ -33,7 +33,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: ci
     if: github.repository == 'shitianyaa/alonabot-plugin-nitter'
     runs-on: ubuntu-latest
     timeout-minutes: 30

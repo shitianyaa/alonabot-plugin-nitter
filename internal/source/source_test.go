@@ -138,6 +138,10 @@ func TestListRSSFallbackToHTMLAndFxRepostGuard(t *testing.T) {
 	if listRes.Status != model.FetchSuccess || len(listRes.Tweets) != 1 || listRes.Tweets[0].ID != "9001" {
 		t.Fatalf("unexpected list fallback result: %+v", listRes)
 	}
+	media := listRes.Tweets[0].Media
+	if len(media) != 1 || !media[0].FromInstance || media[0].URL != nitterSrv.URL+"/pic/media%2FListPic.jpg" || media[0].FallbackURL != "https://pbs.twimg.com/media/ListPic.jpg" {
+		t.Fatalf("unexpected list image routes: %+v", media)
+	}
 }
 
 func TestResolveStatusFallbackFxToVx(t *testing.T) {

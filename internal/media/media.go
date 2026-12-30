@@ -91,7 +91,8 @@ func (d *Downloader) PrepareTweet(ctx context.Context, tweet model.Tweet, opts P
 		urls := orderedDownloadURLs(item, opts.Quality)
 		var got *Downloaded
 		for _, candidateURL := range urls {
-			dl, err := d.downloadOne(ctx, candidateURL, item.Kind, item.FromInstance, maxSize, opts.TempDir)
+			fromInstance := item.FromInstance && candidateURL == item.URL
+			dl, err := d.downloadOne(ctx, candidateURL, item.Kind, fromInstance, maxSize, opts.TempDir)
 			if err == nil {
 				got = &dl
 				break
@@ -174,6 +175,7 @@ func orderedDownloadURLs(item model.MediaItem, quality string) []string {
 	if item.Kind == model.MediaImage {
 		appendUnique(preferPBSQuality(item.URL, quality))
 		appendUnique(item.URL)
+		appendUnique(preferPBSQuality(item.FallbackURL, quality))
 		appendUnique(item.FallbackURL)
 		return out
 	}

@@ -23,6 +23,10 @@ type rawArgs struct {
 	Raw string `arg:"text,raw"`
 }
 
+type optionalArgs struct {
+	Raw string `arg:"text,raw" default:""`
+}
+
 // Register 注册全部公开查询与管理员运维指令。
 func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) {
 	// 1. 公开查询指令（3 条）
@@ -46,7 +50,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 	})
 
 	// 2. 管理员运维指令（7 条）
-	p.Command("推文检查").Description("立即检查指定分组并推送新帖：/推文检查 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	p.Command("推文检查").Description("立即检查指定分组并推送新帖：/推文检查 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		snap := subSvc.Runtime.Snapshot()
 		group, msg := subscription.ResolveGroupForCheck(snap.Groups, c.Session(), strings.TrimSpace(a.Raw))
 		if msg != "" {
@@ -62,7 +66,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		return c.Reply(report.FormatSummary())
 	})
 
-	p.Command("推文暂停").Description("暂停指定分组或全部推文推送：/推文暂停 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	p.Command("推文暂停").Description("暂停指定分组或全部推文推送：/推文暂停 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		msg, err := subSvc.Pause(c, subSvc.Runtime.Snapshot(), a.Raw)
 		if err != nil {
 			return err
@@ -70,7 +74,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		return c.Reply(msg)
 	})
 
-	p.Command("推文恢复").Description("恢复推文推送并重建基线：/推文恢复 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	p.Command("推文恢复").Description("恢复推文推送并重建基线：/推文恢复 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		msg, err := subSvc.Resume(c, subSvc.Runtime.Snapshot(), a.Raw)
 		if err != nil {
 			return err
@@ -78,7 +82,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		return c.Reply(msg)
 	})
 
-	p.Command("推文清理").Description("重置指定分组或全部分组的已读进度与水位：/推文清理 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	p.Command("推文清理").Description("重置指定分组或全部分组的已读进度与水位：/推文清理 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		msg, err := subSvc.ClearProgress(c, subSvc.Runtime.Snapshot(), a.Raw)
 		if err != nil {
 			return err
@@ -87,7 +91,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 	})
 
 	bl := p.Group("推文黑名单").Permission(permission.Admin)
-	bl.Command("查看").Alias("list", "show", "查询").Description("查看作者黑名单：/推文黑名单 查看 [目标SID]").Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	bl.Command("查看").Alias("list", "show", "查询").Description("查看作者黑名单：/推文黑名单 查看 [目标SID]").Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		target := strings.TrimSpace(a.Raw)
 		if target == "" {
 			target = c.Session()
@@ -138,7 +142,7 @@ func Register(p *sdk.Plugin, qSvc *query.Service, subSvc *subscription.Service) 
 		return c.Reply(msg)
 	})
 
-	p.Command("博主导出").Description("导出指定或全部博主分组订阅清单：/博主导出 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a rawArgs) error {
+	p.Command("博主导出").Description("导出指定或全部博主分组订阅清单：/博主导出 [分组名]").Permission(permission.Admin).Handle(func(c *sdk.CommandContext, a optionalArgs) error {
 		return c.Reply(subSvc.ExportBloggers(subSvc.Runtime.Snapshot(), a.Raw))
 	})
 }

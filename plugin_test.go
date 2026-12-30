@@ -282,9 +282,11 @@ func TestPluginEndToEndCoreCommandsAndPreview(t *testing.T) {
 </channel></rss>`
 	mu.Unlock()
 	res = h.Text(groupChat, admin, "/推文检查 科技组")
+	// 订阅推送是主动消息，检查摘要才是命令回复。
 	joinedCheck := joinSends(res.Sends)
-	if !strings.Contains(joinedCheck, "Breaking Lunar Discovery") || !strings.Contains(joinedCheck, "发现新推文 1 条") {
-		t.Fatalf("expected incremental push + summary, got %q", joinedCheck)
+	pushed := joinSends(h.TakeBackgroundSends())
+	if !strings.Contains(pushed, "Breaking Lunar Discovery") || !strings.Contains(joinedCheck, "发现新推文 1 条") {
+		t.Fatalf("expected incremental push + summary, got push=%q summary=%q", pushed, joinedCheck)
 	}
 
 	// 9. /推文暂停 -> /推文恢复 -> /推文清理

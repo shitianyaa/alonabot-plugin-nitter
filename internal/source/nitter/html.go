@@ -247,12 +247,7 @@ func collectAttachmentsNode(root *xhtml.Node, instanceBase string, dst *[]model.
 					href := strings.TrimSpace(attrValue(n, "href"))
 					if href != "" && IsAuthorImageSrc(href) {
 						*hasAuthor = true
-						u, fromInst := normalizeNitterMediaURL(href, instanceBase)
-						appendUniqueMedia(dst, seen, model.MediaItem{
-							Kind:         model.MediaImage,
-							URL:          u,
-							FromInstance: fromInst,
-						})
+						appendUniqueMedia(dst, seen, imageItem(href, instanceBase))
 						return
 					}
 				}
@@ -260,17 +255,7 @@ func collectAttachmentsNode(root *xhtml.Node, instanceBase string, dst *[]model.
 				src := strings.TrimSpace(attrValue(n, "src"))
 				if IsAuthorImageSrc(src) {
 					*hasAuthor = true
-					u, fromInst := normalizeNitterMediaURL(src, instanceBase)
-					kind := model.MediaImage
-					if isVideoThumbSrc(src) {
-						kind = model.MediaVideo
-					}
-					appendUniqueMedia(dst, seen, model.MediaItem{
-						Kind:         kind,
-						URL:          u,
-						ThumbnailURL: u,
-						FromInstance: fromInst,
-					})
+					appendUniqueMedia(dst, seen, imageItem(src, instanceBase))
 				}
 			}
 		}

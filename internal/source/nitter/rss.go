@@ -178,19 +178,7 @@ func parseRSSDescriptionHTML(descHTML, instanceBase string) (text string, media 
 					src := strings.TrimSpace(attrValue(n, "src"))
 					if IsAuthorImageSrc(src) {
 						hasAuthorMedia = true
-						resolved, fromInst := normalizeNitterMediaURL(src, instanceBase)
-						if resolved != "" {
-							kind := model.MediaImage
-							if isVideoThumbSrc(src) {
-								kind = model.MediaVideo
-							}
-							appendUniqueMedia(&media, seenMedia, model.MediaItem{
-								Kind:         kind,
-								URL:          resolved,
-								ThumbnailURL: resolved,
-								FromInstance: fromInst,
-							})
-						}
+						appendUniqueMedia(&media, seenMedia, imageItem(src, instanceBase))
 					}
 				}
 			}
@@ -274,6 +262,22 @@ func decodeBase64MediaPath(rawPath string) (string, bool) {
 		}
 	}
 	return string(b), true
+}
+
+func imageItem(src, instanceBase string) model.MediaItem {
+	resolved, fromInstance := normalizeNitterMediaURL(src, instanceBase)
+	item := model.MediaItem{Kind: model.MediaImage, URL: resolved, FromInstance: fromInstance}
+	if isVideoThumbSrc(src) {
+		item.Kind = model.MediaVideo
+	} else if strings.HasPrefix(resolved, "https://pbs.twimg.com/media/") {
+		// 普通图片优先保留实例给出的完整地址，实例不可用时再尝试直连。
+		full := absURL(instanceBase, src)
+		if u, err := url.Parse(full); err == nil && strings.Contains(u.Path, "/pic/media/") && isSameInstance(full, instanceBase) {
+			item.URL, item.FallbackURL, item.FromInstance = full, resolved, true
+		}
+	}
+	item.ThumbnailURL = item.URL
+	return item
 }
 
 // normalizeNitterMediaURL 尽量把 /pic/orig/... 或 /pic/enc/... 还原为直连 pbs.twimg.com 或保留实例代理路径。
